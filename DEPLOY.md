@@ -97,7 +97,7 @@ git push -u origin main
 4. Aggiungi variabile d'ambiente:
    - `NEXT_PUBLIC_API_URL` = `https://spesasmart-backend.onrender.com/api/v1`
 5. Clicca **Deploy**
-6. Il sito sarà disponibile su: `https://spesasmart.vercel.app`
+6. Il sito sarà disponibile su: `https://spesasmart-seven.vercel.app` (NON `spesasmart.vercel.app`: quel dominio appartiene a un altro progetto Vercel, un prototipo Expo "BudgetBasket")
 
 ### Token per CI/CD automatico
 - Account Settings → **Tokens** → crea token `spesasmart-deploy`
@@ -125,7 +125,7 @@ UptimeRobot lo pinga ogni 5 minuti, gratis.
 
 ## STEP 7 — Verifica finale
 
-Apri il browser e vai su `https://spesasmart.vercel.app`
+Apri il browser e vai su `https://spesasmart-seven.vercel.app`
 
 Dovresti vedere:
 - ✅ Homepage con barra di ricerca
@@ -169,7 +169,7 @@ Il codice non cambia. Zero refactoring.
 
 | Servizio | URL |
 |---|---|
-| Frontend | https://spesasmart.vercel.app |
+| Frontend | https://spesasmart-seven.vercel.app |
 | Backend API | https://spesasmart-backend.onrender.com |
 | API Docs | https://spesasmart-backend.onrender.com/docs |
 | Health check | https://spesasmart-backend.onrender.com/health |
