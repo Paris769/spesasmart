@@ -31,6 +31,12 @@ ALLOWED_DOMAINS = (
     "eurospin.it",
     "iper.it",
     "everli.com",
+    "penny.it",
+    "aldi.it",
+    "lidl.it",
+    "mdspa.it",
+    "easycoop.com",
+    "famila.it",
 )
 
 

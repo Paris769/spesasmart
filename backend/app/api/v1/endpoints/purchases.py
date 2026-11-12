@@ -34,7 +34,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
 
-router = APIRouter(prefix="/purchases", tags=["purchases"])
+from app.core.feature_gates import block_personal_features
+
+router = APIRouter(prefix="/purchases", tags=["purchases"], dependencies=[Depends(block_personal_features)])
 
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
 VALID_SOURCES = ("receipt", "plan", "manual")

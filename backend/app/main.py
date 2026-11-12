@@ -1,18 +1,21 @@
-import os
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.api.v1.router import api_router
+from app.core.config import settings
 
 ALLOWED_ORIGINS = [
     "http://localhost:3000",
     "http://127.0.0.1:3000",
     "https://spesasmart.it",
     "https://www.spesasmart.it",
+    # Il frontend vero (spesasmart.vercel.app e' un ALTRO progetto).
+    "https://spesasmart-seven.vercel.app",
 ]
-if vercel := os.getenv("VERCEL_URL"):
+if vercel := settings.VERCEL_URL:
     ALLOWED_ORIGINS.append(f"https://{vercel}")
-if frontend := os.getenv("FRONTEND_URL"):
+if frontend := settings.FRONTEND_URL:
     ALLOWED_ORIGINS.append(frontend)
+ALLOWED_ORIGINS.extend(settings.CORS_ALLOWED_ORIGINS)
 
 app = FastAPI(
     title="SpesaSmart API",
@@ -23,7 +26,6 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    allow_origin_regex=r"https://spesasmart[a-z0-9\-]*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

@@ -22,12 +22,13 @@ import logging
 import os
 import re
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
 
 import asyncpg
 import httpx
 from bs4 import BeautifulSoup
 
-from ..aliases import preserve_flyer_promos
+from ..aliases import resolve_existing
 
 log = logging.getLogger("eurospin")
 
@@ -65,6 +66,34 @@ _IMG_ID_RE = re.compile(r"/smt/(\d+)\.(?:jpg|png|webp)", re.I)
 
 # Regex per trovare il prezzo numerico (es. "1,00 €" → "1.00")
 _PRICE_RE = re.compile(r"([\d]+[.,][\d]+)")
+
+
+def _price_state(row: dict) -> tuple:
+    """Confronta anche i NULL, alla precisione delle colonne NUMERIC del DB."""
+    def number(key: str, precision: str):
+        value = row.get(key)
+        return Decimal(str(value)).quantize(Decimal(precision), rounding=ROUND_HALF_UP) if value is not None else None
+
+    return (
+        number("price", "0.01"), number("original_price", "0.01"),
+        row.get("promo_label"), number("price_per_unit", "0.0001"),
+        row.get("in_stock"), row.get("promo_expires"),
+    )
+
+
+def _effective_price(product: dict, promo: dict | None) -> dict:
+    """Definisce lo stato finale prima del confronto, inclusa la promo valida."""
+    state = {key: product.get(key) for key in (
+        "price", "original_price", "promo_label", "price_per_unit",
+    )}
+    state["in_stock"] = product.get("in_stock", True)
+    state["promo_expires"] = None
+    if promo:
+        state["promo_expires"] = promo["promo_expires"]
+        for key in ("original_price", "promo_label"):
+            if state[key] is None:
+                state[key] = promo[key]
+    return state
 
 
 class EurospinSpider:
@@ -436,107 +465,102 @@ class EurospinSpider:
             )
             return True
 
-        # Upsert prodotto
-        prod_id = await self.conn.fetchval(
-            "SELECT id FROM products WHERE barcode = $1 LIMIT 1", p["barcode"]
-        )
-        if prod_id is None:
-            prod_id = await self.conn.fetchval(
-                """
-                INSERT INTO products (barcode, name, brand, image_url, source)
-                VALUES ($1, $2, $3, $4, $5)
-                RETURNING id
-                """,
-                p["barcode"],
-                p["name"],
-                p.get("brand"),
-                p.get("image_url"),
-                SOURCE,
-            )
-        else:
-            await self.conn.execute(
-                """
-                UPDATE products
-                SET name      = $2,
-                    brand     = COALESCE($3, brand),
-                    image_url = COALESCE($4, image_url),
-                    updated_at = NOW()
-                WHERE id = $1
-                """,
-                prod_id,
-                p["name"],
-                p.get("brand"),
-                p.get("image_url"),
-            )
-
-        now = datetime.now(timezone.utc)
-
-        # Se il prezzo NON e' cambiato ci limitiamo a ribadire la rilevazione
-        # sulla riga corrente. Prima ogni run spegneva le righe e ne inseriva di
-        # nuove: con offerte nazionali identiche su centinaia di negozi questo
-        # produceva ~300.000 righe di storico al giorno tutte uguali (oltre 3
-        # milioni accumulate, ~1 GB) senza aggiungere alcuna informazione.
-        aggiornati = await self.conn.fetch(
-            """
-            UPDATE prices
-            SET scraped_at = $4, in_stock = TRUE
-            WHERE product_id = $1
-              AND store_id = ANY($2::uuid[])
-              AND is_current = TRUE
-              AND price = $3
-            RETURNING store_id
-            """,
-            prod_id,
-            store_ids,
-            p["price"],
-            now,
-        )
-        invariati = {str(r["store_id"]) for r in aggiornati}
-        da_scrivere = [sid for sid in store_ids if str(sid) not in invariati]
-
-        if not da_scrivere:
-            await preserve_flyer_promos(self.conn, store_ids, [prod_id])
+        if not store_ids:
             return True
 
-        # Solo dove il prezzo e' cambiato (o mancava): storicizza e inserisci.
-        await self.conn.execute(
-            """
-            UPDATE prices
-            SET is_current = FALSE
-            WHERE product_id = $1
-              AND store_id = ANY($2::uuid[])
-              AND is_current = TRUE
-            """,
-            prod_id,
-            da_scrivere,
-        )
-
-        await self.conn.executemany(
-            """
-            INSERT INTO prices
-                (product_id, store_id, price, original_price, promo_label,
-                 price_per_unit, in_stock, is_current, source, scraped_at)
-            VALUES ($1, $2, $3, $4, $5, $6, TRUE, TRUE, $7, $8)
-            """,
-            [
-                (
-                    prod_id,
-                    sid,
-                    p["price"],
-                    p.get("original_price"),
-                    p.get("promo_label"),
-                    p.get("price_per_unit"),
-                    SOURCE,
-                    now,
+        async with self.conn.transaction():
+            # Rispetta gli alias del dedup senza riscrivere il prodotto superstite.
+            ids, direct = await resolve_existing(self.conn, [p["barcode"]])
+            prod_id = ids.get(p["barcode"])
+            if prod_id is None:
+                prod_id = await self.conn.fetchval(
+                    """INSERT INTO products (barcode, name, brand, image_url, source)
+                       VALUES ($1, $2, $3, $4, $5) RETURNING id""",
+                    p["barcode"], p["name"], p.get("brand"), p.get("image_url"), SOURCE,
                 )
-                for sid in da_scrivere
-            ],
-        )
-        # Eredita i metadati promo dei volantini validi appena spenti: il
-        # flip qui sopra spegneva le righe source='flyer' (promo_expires,
-        # original_price) sugli stessi (store, product) e le promo sparivano
-        # dal feed offerte entro 24h.
-        await preserve_flyer_promos(self.conn, store_ids, [prod_id])
+            elif p["barcode"] in direct:
+                await self.conn.execute(
+                    """UPDATE products
+                       SET name = $2, brand = COALESCE($3, brand),
+                           image_url = COALESCE($4, image_url), updated_at = NOW()
+                       WHERE id = $1
+                         AND (name IS DISTINCT FROM $2
+                              OR brand IS DISTINCT FROM COALESCE($3, brand)
+                              OR image_url IS DISTINCT FROM COALESCE($4, image_url))""",
+                    prod_id, p["name"], p.get("brand"), p.get("image_url"),
+                )
+
+            # Un prezzo di altra fonte non conferma una rilevazione Eurospin.
+            rows = await self.conn.fetch(
+                """SELECT store_id, price, original_price, promo_label,
+                          price_per_unit, in_stock, promo_expires, quarantined
+                   FROM prices
+                   WHERE product_id = $1 AND store_id = ANY($2::uuid[])
+                     AND is_current = TRUE AND source = $3
+                   ORDER BY scraped_at DESC NULLS LAST, id DESC
+                   FOR UPDATE""",
+                prod_id, store_ids, SOURCE,
+            )
+            current, in_quarantena = {}, {}
+            for row in rows:
+                target = in_quarantena if row["quarantined"] else current
+                target.setdefault(str(row["store_id"]), dict(row))
+
+            # Include la riga corrente gia' arricchita: resta una sorgente valida
+            # anche quando il prune ha eliminato il volantino originale.
+            promos = await self.conn.fetch(
+                """SELECT DISTINCT ON (store_id)
+                          store_id, original_price, promo_label, promo_expires
+                   FROM prices
+                   WHERE product_id = $1 AND store_id = ANY($2::uuid[])
+                     AND source = ANY($3::text[]) AND NOT quarantined
+                     AND promo_expires >= CURRENT_DATE
+                     AND (original_price IS NULL OR original_price > $4)
+                   ORDER BY store_id, scraped_at DESC NULLS LAST, id DESC""",
+                prod_id, store_ids, ["flyer", SOURCE], p["price"],
+            )
+            promo_by_store = {str(row["store_id"]): dict(row) for row in promos}
+            states = {
+                str(sid): _effective_price(p, promo_by_store.get(str(sid)))
+                for sid in store_ids
+            }
+            unchanged = [sid for sid in store_ids if str(sid) in current
+                         and _price_state(current[str(sid)]) == _price_state(states[str(sid)])]
+            unchanged_ids = {str(sid) for sid in unchanged}
+            # Lo stesso prezzo gia' messo in quarantena dall'audit resta li':
+            # riscriverlo come riga nuova annullerebbe la quarantena.
+            sospetti = {str(sid) for sid in store_ids if str(sid) not in unchanged_ids
+                        and str(sid) in in_quarantena
+                        and _price_state(in_quarantena[str(sid)]) == _price_state(states[str(sid)])}
+            changed = [sid for sid in store_ids
+                       if str(sid) not in unchanged_ids and str(sid) not in sospetti]
+            now = datetime.now(timezone.utc)
+            if unchanged:
+                # Conferma necessaria ai lettori attuali, fino alla Fase 1.
+                await self.conn.execute(
+                    """UPDATE prices SET scraped_at = $4
+                       WHERE product_id = $1 AND store_id = ANY($2::uuid[])
+                         AND is_current = TRUE AND source = $3 AND NOT quarantined""",
+                    prod_id, unchanged, SOURCE, now,
+                )
+            if changed:
+                await self.conn.execute(
+                    """UPDATE prices SET is_current = FALSE
+                       WHERE product_id = $1 AND store_id = ANY($2::uuid[])
+                         AND is_current = TRUE""",
+                    prod_id, changed,
+                )
+                await self.conn.executemany(
+                    """INSERT INTO prices
+                           (product_id, store_id, price, original_price, promo_label,
+                            price_per_unit, in_stock, promo_expires, is_current,
+                            source, scraped_at)
+                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, $9, $10)""",
+                    [(prod_id, sid, states[str(sid)]["price"],
+                      states[str(sid)]["original_price"], states[str(sid)]["promo_label"],
+                      states[str(sid)]["price_per_unit"], states[str(sid)]["in_stock"],
+                      states[str(sid)]["promo_expires"], SOURCE, now) for sid in changed],
+                )
         return True
 
     # ------------------------------------------------------------------

@@ -65,7 +65,9 @@ from app.core.config import settings
 from app.db.session import get_db
 from app.services import assistant_tools as at
 
-router = APIRouter(prefix="/assistant", tags=["assistant"])
+from app.core.feature_gates import block_personal_features
+
+router = APIRouter(prefix="/assistant", tags=["assistant"], dependencies=[Depends(block_personal_features)])
 logger = logging.getLogger("spesasmart.assistant")
 
 # ───────────────────────────── configurazione ─────────────────────────────

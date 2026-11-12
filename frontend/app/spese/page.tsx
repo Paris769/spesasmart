@@ -17,6 +17,7 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
+import { RECEIPT_ACCEPT, RECEIPT_FORMATS, receiptFileError } from "@/components/scanner/receipt-file";
 import LocationBar from "@/components/ui/LocationBar";
 import ProductPicker from "@/components/ui/ProductPicker";
 import RebuildResult from "@/components/ui/RebuildResult";
@@ -52,8 +53,6 @@ import {
  * /rebuild/from-items possono ancora non esistere (404/405) e in quel caso
  * si spiega la situazione invece di mostrare un errore tecnico.
  */
-
-const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 
 type ManualItem = {
   uid: string;
@@ -293,20 +292,14 @@ export default function SpesePage() {
     setUploadError(null);
     setReceipt(null);
     setReceiptSaved(false);
+    if (fileRef.current) fileRef.current.value = "";
+    const validationError = receiptFileError(file);
+    if (validationError) {
+      setUploadError(validationError);
+      return;
+    }
     if (!emailOk) {
       setUploadError("Inserisci prima la tua email: e' la chiave del tuo storico.");
-      return;
-    }
-    const okType =
-      file.type.startsWith("image/") ||
-      file.type === "application/pdf" ||
-      /\.(jpg|jpeg|png|webp|heic|pdf)$/i.test(file.name);
-    if (!okType) {
-      setUploadError("Formato non supportato: carica una foto dello scontrino o un PDF.");
-      return;
-    }
-    if (file.size > MAX_UPLOAD_BYTES) {
-      setUploadError("File troppo grande: il limite e' 10 MB.");
       return;
     }
     setUploading(true);
@@ -486,7 +479,7 @@ export default function SpesePage() {
           <div className="min-w-0 flex-1">
             <p className="text-sm font-extrabold text-deep">Carica uno scontrino</p>
             <p className="mt-0.5 text-[12px] text-stone-500">
-              Foto o PDF, fino a 10 MB. Leggo gli articoli e li salvo come spesa.
+              {RECEIPT_FORMATS}. HEIC/HEIF da convertire prima del caricamento.
             </p>
           </div>
         </div>
@@ -502,7 +495,7 @@ export default function SpesePage() {
           id="spese-file"
           ref={fileRef}
           type="file"
-          accept="image/*,application/pdf"
+          accept={RECEIPT_ACCEPT}
           className="sr-only"
           disabled={uploading}
           onChange={(e) => void onPickFile(e.target.files?.[0])}

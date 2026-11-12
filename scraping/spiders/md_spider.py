@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 from html import unescape
 from typing import Optional
@@ -131,63 +132,66 @@ class MdSpider:
         return node.get("data-flyer-code"), link or url
 
     async def ensure_store(self, pv: dict) -> str | None:
-        # Le offerte MD arrivano dal volantino e valgono nei punti vendita, non
-        # solo in quello da cui lo scarichiamo. Le teniamo quindi su un unico
-        # punto "offerte" nazionale, come Lidl/Penny/Aldi: il serving le mostra
-        # dove MD ha davvero negozi (vedi core/geo_coverage). Prima finivano sul
-        # PV di Budrio e nessun altro in Italia le vedeva.
+        # La variante acquisita prova le offerte solo per questo punto vendita.
+        # Senza coordinate reali non inventiamo una posizione nazionale.
         info = pv.get("pv") or {}
-        external_id = "md-offerte"
-        row = await self.conn.fetchrow(
-            """
-            SELECT s.id
-            FROM stores s
-            JOIN chains c ON c.id = s.chain_id
-            WHERE c.slug = $1 AND s.external_id = $2
-            """,
-            CHAIN_SLUG,
-            external_id,
-        )
-        if row:
-            return str(row["id"])
-
+        lat = _num(info.get("latitudine"))
+        lng = _num(info.get("longitudine"))
+        if not lat or not lng or not math.isfinite(lat) or not math.isfinite(lng) or not (35 <= lat <= 48 and 6 <= lng <= 19):
+            log.warning("MD PV %s: coordinate non verificabili, nessuna scrittura", self.pv_id)
+            return None
+        external_id = f"{STORE_EXTERNAL_PREFIX}-{self.pv_id}"
         name = f"MD {info.get('citta') or 'Volantino'}".strip()
-        city = info.get("citta") or ""
-        province = (info.get("link_scheda") or "").split("/")[-2][:2] if info.get("link_scheda") else ""
-        address = info.get("indirizzo") or "Volantino online"
-        lat = _num(info.get("latitudine")) or 41.8719
-        lng = _num(info.get("longitudine")) or 12.5674
-
         if self.dry_run:
-            log.info("[DRY] Creerebbe store %s", name)
+            log.info("[DRY] Userebbe il solo store %s (%s)", name, external_id)
             return "00000000-0000-0000-0000-000000000000"
 
         chain_id = await self.conn.fetchval("SELECT id FROM chains WHERE slug=$1", CHAIN_SLUG)
         if not chain_id:
             log.error("Chain '%s' non trovata", CHAIN_SLUG)
             return None
+        async with self.conn.transaction():
+            # Ritira il vecchio contenitore virtuale e i suoi prezzi correnti.
+            # Lo storico resta intatto; il backend deve comunque escluderlo.
+            await self.conn.execute(
+                """UPDATE prices SET is_current = FALSE
+                   WHERE is_current = TRUE AND source IN ('md', 'flyer')
+                     AND store_id IN (SELECT id FROM stores
+                                      WHERE chain_id = $1 AND external_id = 'md-offerte')""",
+                chain_id,
+            )
+            await self.conn.execute(
+                """UPDATE stores SET is_active = FALSE
+                   WHERE chain_id = $1 AND external_id = 'md-offerte' AND is_active = TRUE""",
+                chain_id,
+            )
+            row = await self.conn.fetchrow(
+                "SELECT id FROM stores WHERE chain_id = $1 AND external_id = $2",
+                chain_id, external_id,
+            )
+            if row:
+                await self.conn.execute(
+                    """UPDATE stores SET coordinates = ST_SetSRID(ST_MakePoint($2, $3), 4326),
+                                         is_active = TRUE
+                       WHERE id = $1 AND (coordinates IS DISTINCT FROM
+                             ST_SetSRID(ST_MakePoint($2, $3), 4326) OR is_active IS DISTINCT FROM TRUE)""",
+                    row["id"], lng, lat,
+                )
+                return str(row["id"])
 
-        return str(await self.conn.fetchval(
-            """
-            INSERT INTO stores
-                (chain_id, name, address, city, province, postal_code,
-                 coordinates, external_id, has_delivery, has_click_collect, is_active)
-            VALUES
-                ($1, $2, $3, $4, $5, $6,
-                 ST_SetSRID(ST_MakePoint($7, $8), 4326),
-                 $9, FALSE, FALSE, TRUE)
-            RETURNING id
-            """,
-            chain_id,
-            name,
-            address,
-            city,
-            province,
-            info.get("cap"),
-            lng,
-            lat,
-            external_id,
-        ))
+            city = info.get("citta") or ""
+            province = (info.get("link_scheda") or "").split("/")[-2][:2] if info.get("link_scheda") else ""
+            store_id = await self.conn.fetchval(
+                """INSERT INTO stores
+                       (chain_id, name, address, city, province, postal_code,
+                        coordinates, external_id, has_delivery, has_click_collect, is_active)
+                   VALUES ($1, $2, $3, $4, $5, $6,
+                           ST_SetSRID(ST_MakePoint($7, $8), 4326), $9, FALSE, FALSE, TRUE)
+                   RETURNING id""",
+                chain_id, name, info.get("indirizzo") or "", city, province,
+                info.get("cap"), lng, lat, external_id,
+            )
+            return str(store_id)
 
     @staticmethod
     def _image_url(product: dict) -> str | None:

@@ -8,7 +8,7 @@ name: Arricchimento immagini
 
 on:
   schedule:
-    # 4 volte al giorno, in slot che non collidono con scraper/cosicomodo/guardian
+    # 4 volte al giorno, in slot distanziati da scraper/cosicomodo/guardian (la coda comune evita comunque le sovrapposizioni)
     - cron: "15 1,9,13,21 * * *"
   workflow_dispatch:
     inputs:
@@ -22,6 +22,13 @@ on:
         required: false
         default: "false"
         type: boolean
+
+# Un workflow scrittore alla volta, inclusi Guardian e gli avvii manuali.
+# La coda conserva fino a 100 run in attesa senza sostituire il precedente.
+concurrency:
+  group: spesasmart-db-writers
+  cancel-in-progress: false
+  queue: max
 
 jobs:
   enrich:

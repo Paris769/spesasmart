@@ -60,10 +60,11 @@ async def prune_prices(conn: asyncpg.Connection, days: int | None = None) -> int
 
     log.info("=== Prune completato: %d righe storiche eliminate ===", total)
 
-    # VACUUM: rende lo spazio riutilizzabile dalla tabella (no VACUUM FULL,
-    # che richiederebbe spazio libero e un lock esclusivo). Se non e' stato
-    # cancellato niente non c'e' spazio da recuperare: si salta, perche' un
-    # VACUUM di prices legge ~2 GB e ne scrive ~0,7 anche quando non serve.
+    # Autovacuum resta attivo. Il VACUUM esplicito si abilita solo quando
+    # serve: eseguirlo dopo ogni prune costa una scansione completa di prices.
+    if os.getenv("PRUNE_VACUUM_ENABLED", "").strip().lower() not in {"1", "true", "yes", "on"}:
+        log.info("VACUUM esplicito disabilitato")
+        return total
     if total == 0:
         log.info("VACUUM saltato: nessuna riga eliminata")
         return total

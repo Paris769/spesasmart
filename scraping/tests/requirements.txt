@@ -1,0 +1,3 @@
+# Solo test offline; nessuna dipendenza runtime aggiuntiva.
+pytest>=8.0
+PyYAML>=6.0

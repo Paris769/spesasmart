@@ -4,7 +4,7 @@ name: Scraper CosìComodo
 # Separato dal workflow "Scraper prezzi" perché lo scrape per-negozio è
 # lungo: lo spider scrapa un sottoinsieme a rotazione (MAX_STORES/giorno),
 # così in pochi giorni copre tutti i 101 negozi senza sforare il timeout.
-# Gira mezz'ora dopo lo scraper principale per non sovraccaricare il DB.
+# La coda condivisa coordina le scritture anche se il cron parte in ritardo.
 
 on:
   schedule:
@@ -34,14 +34,18 @@ on:
         default: ""
         type: string
 
+# Un workflow scrittore alla volta, inclusi Guardian e gli avvii manuali.
+# La coda conserva fino a 100 run in attesa senza sostituire il precedente.
+concurrency:
+  group: spesasmart-db-writers
+  cancel-in-progress: false
+  queue: max
+
 jobs:
   scrape:
     name: Scrape CosìComodo
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    concurrency:
-      group: cosicomodo-scraper
-      cancel-in-progress: false
 
     steps:
       - uses: actions/checkout@v4
@@ -64,14 +68,6 @@ jobs:
           FLAGS=""
           if [ "${{ inputs.dry_run }}" = "true" ]; then FLAGS="--dry-run"; fi
           python -m scraping.runner --chain cosicomodo $FLAGS
-
-      - name: Dedup prodotti
-        # Unisce i prodotti CosìComodo appena scrapati con le altre catene
-        # (match esatto su EAN). Saltato in dry-run.
-        if: ${{ inputs.dry_run != 'true' }}
-        env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-        run: python -m scraping.runner --chain dedup
 
       - name: Notifica fallimento
         if: failure()

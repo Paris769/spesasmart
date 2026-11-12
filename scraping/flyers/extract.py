@@ -369,6 +369,7 @@ def normalize_md(chain_dir: Path) -> list[dict]:
                 "source_code": str(prod.get("code") or prod.get("idProduct") or "") or None,
                 "qty_norm": _md_qty_norm(prod),
                 "flyer": data.get("flyer_code"),
+                "pv_id": data.get("pv_id"),
             })
     return items
 

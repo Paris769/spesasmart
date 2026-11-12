@@ -23,11 +23,12 @@ on:
         default: "false"
         type: boolean
 
-# Un solo run alla volta: due scrape in parallelo si contenderebbero le
-# connessioni del pooler e si spegnerebbero i prezzi a vicenda.
+# Un workflow scrittore alla volta, inclusi Guardian e gli avvii manuali.
+# La coda conserva fino a 100 run in attesa senza sostituire il precedente.
 concurrency:
-  group: scraper-prezzi
+  group: spesasmart-db-writers
   cancel-in-progress: false
+  queue: max
 
 env:
   PYTHON_VERSION: "3.12"
@@ -91,8 +92,8 @@ jobs:
     strategy:
       # Una catena che fallisce non deve fermare le altre 11.
       fail-fast: false
-      # Tetto al parallelismo: il pooler del database ha un numero limitato di
-      # connessioni, e con troppi job insieme cadono a meta' scrittura.
+      # Parallelismo INTERNO a questo workflow; il gruppo comune impedisce
+      # sovrapposizioni con gli altri workflow scrittori durante tutta la matrice.
       max-parallel: 4
       matrix:
         chain: [esselunga, conad, carrefour, eurospin, iper, coop, pam, penny, aldi, lidl, md, famila]

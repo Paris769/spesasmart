@@ -1,36 +1,63 @@
-"""
-Endpoint per il parsing degli scontrini fiscali italiani tramite Claude Vision.
-
-POST /receipts/parse
-  - Accetta immagine (JPEG/PNG/WEBP) o PDF dello scontrino
-  - Estrae: negozio, data, articoli (nome, prezzo, quantità)
-  - Tenta il match degli articoli con i prodotti nel DB
-  - Ritorna dati strutturati pronti per la visualizzazione
-  - Se viene passato il campo `email`, salva anche la spesa nello storico
-    (purchases/purchase_items, source='receipt') e ritorna `purchase_id`.
-    Senza `email` non scrive nulla: il comportamento resta quello storico.
-"""
+"""Parser cloud sospeso: anteprima senza salvataggio automatico nello storico."""
+import asyncio
 import base64
 import json
+import time
+from collections import deque
 from datetime import date
 from typing import Optional
 
+import anthropic
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.endpoints.purchases import (
-    check_purchase_quota,
-    insert_purchase,
-    validate_purchase_email,
-)
 from app.core.config import settings
+from app.core.feature_gates import require_cloud_ocr
 from app.db.session import get_db
 
 router = APIRouter(prefix="/receipts", tags=["receipts"])
 
 ALLOWED_MIME = {"image/jpeg", "image/png", "image/webp", "application/pdf"}
 MAX_SIZE_MB = 10
+MAX_UPLOAD_BYTES = MAX_SIZE_MB * 1024 * 1024
+_ocr_slots = asyncio.Semaphore(settings.OCR_MAX_CONCURRENCY)
+_ocr_requests: deque[float] = deque()
+
+
+class ReceiptItem(BaseModel):
+    model_config = ConfigDict(strict=True)
+    name: str = Field(min_length=1, max_length=500)
+    quantity: Optional[float] = Field(default=1, gt=0, allow_inf_nan=False)
+    unit_price: Optional[float] = Field(default=None, allow_inf_nan=False)
+    total_price: Optional[float] = Field(default=None, allow_inf_nan=False)
+    is_discount: bool = False
+
+    @field_validator("name")
+    @classmethod
+    def nonempty_name(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Nome articolo vuoto")
+        return value.strip()
+
+
+class ReceiptData(BaseModel):
+    model_config = ConfigDict(strict=True)
+    store_name: Optional[str] = Field(default=None, max_length=500)
+    store_address: Optional[str] = Field(default=None, max_length=1000)
+    store_chain: Optional[str] = Field(default=None, max_length=100)
+    purchase_date: Optional[str] = None
+    total_amount: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    items: list[ReceiptItem] = Field(max_length=200)
+
+    @field_validator("purchase_date")
+    @classmethod
+    def valid_date(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None:
+            date.fromisoformat(value)
+        return value
+
 
 PARSE_PROMPT = """Analizza questo scontrino fiscale italiano ed estrai le informazioni in formato JSON.
 
@@ -59,106 +86,80 @@ Regole:
 - is_discount = true per righe con importo negativo (sconti, promo)"""
 
 
-def _parse_date(value) -> Optional[date]:
-    """La data dello scontrino arriva come stringa dal modello: se non e' una
-    ISO valida la spesa viene salvata senza data (purchase_date NULL)."""
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        return date.fromisoformat(value.strip()[:10])
-    except ValueError:
-        return None
+def _check_ocr_quota() -> None:
+    # Tetto per processo, anche senza email. Nessun dato personale nei bucket.
+    now = time.monotonic()
+    while _ocr_requests and now - _ocr_requests[0] >= 3600:
+        _ocr_requests.popleft()
+    if len(_ocr_requests) >= settings.OCR_MAX_REQUESTS_PER_HOUR:
+        raise HTTPException(status_code=429, detail="Quota OCR temporaneamente esaurita")
+    _ocr_requests.append(now)
 
 
-async def _resolve_chain_slug(db: AsyncSession, chain_name: Optional[str]) -> Optional[str]:
-    """Catena letta dallo scontrino ('Esselunga') -> slug reale della tabella
-    chains, cosi' lo storico e' confrontabile con prezzi e offerte. Se non la
-    riconosciamo, chain_slug resta NULL (meglio vuoto che inventato)."""
-    name = (chain_name or "").strip().lower()
-    if not name:
-        return None
-    result = await db.execute(
-        text("""
-            SELECT slug FROM chains
-            WHERE lower(slug) = :name OR lower(name) = :name
-            LIMIT 1
-        """),
-        {"name": name},
-    )
-    row = result.first()
-    return row[0] if row else None
-
-
-@router.post("/parse")
-async def parse_receipt(
-    file: UploadFile = File(...),
-    email: Optional[str] = Form(None),
-    db: AsyncSession = Depends(get_db),
-):
+async def _parse_cloud_receipt(file: UploadFile, db: AsyncSession) -> dict:
     if not settings.ANTHROPIC_API_KEY:
-        raise HTTPException(status_code=503, detail="Servizio OCR non configurato (ANTHROPIC_API_KEY mancante)")
-
-    # Email opzionale: se c'e', validiamo e controlliamo la quota PRIMA di
-    # spendere una chiamata al modello.
-    persist_email: Optional[str] = None
-    if email is not None and email.strip():
-        persist_email = validate_purchase_email(email)
-        await check_purchase_quota(db, persist_email)
-
+        raise HTTPException(status_code=503, detail="Servizio OCR non configurato")
     content_type = file.content_type or ""
     if content_type not in ALLOWED_MIME:
-        raise HTTPException(status_code=400, detail=f"Formato non supportato: {content_type}. Usa JPEG, PNG, WEBP o PDF.")
+        raise HTTPException(status_code=400, detail="Formato non supportato. Usa JPEG, PNG, WEBP o PDF.")
+    if _ocr_slots.locked():
+        raise HTTPException(status_code=429, detail="OCR occupato, riprova più tardi")
 
-    raw = await file.read()
-    if len(raw) > MAX_SIZE_MB * 1024 * 1024:
-        raise HTTPException(status_code=400, detail=f"File troppo grande (max {MAX_SIZE_MB} MB)")
-
-    # Per PDF usiamo il media type document, per immagini image
-    b64 = base64.standard_b64encode(raw).decode()
-    if content_type == "application/pdf":
-        media_source = {"type": "base64", "media_type": "application/pdf", "data": b64}
-        content_block = {"type": "document", "source": media_source}
-    else:
-        media_source = {"type": "base64", "media_type": content_type, "data": b64}
-        content_block = {"type": "image", "source": media_source}
+    async with _ocr_slots:
+        _check_ocr_quota()
+        # Un byte oltre il limite basta a rifiutare senza caricare tutto il file.
+        raw = await file.read(MAX_UPLOAD_BYTES + 1)
+        if len(raw) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail=f"File troppo grande (max {MAX_SIZE_MB} MB)")
+        if not raw:
+            raise HTTPException(status_code=400, detail="File vuoto")
+        content_block = {
+            "type": "document" if content_type == "application/pdf" else "image",
+            "source": {"type": "base64", "media_type": content_type,
+                       "data": base64.standard_b64encode(raw).decode()},
+        }
+        try:
+            async with anthropic.AsyncAnthropic(
+                api_key=settings.ANTHROPIC_API_KEY,
+                timeout=settings.OCR_TIMEOUT_SECONDS,
+                max_retries=0,
+            ) as client:
+                message = await asyncio.wait_for(
+                    client.messages.create(
+                        model="claude-haiku-4-5-20251001",
+                        max_tokens=2048,
+                        messages=[{"role": "user", "content": [
+                            content_block, {"type": "text", "text": PARSE_PROMPT},
+                        ]}],
+                    ),
+                    timeout=settings.OCR_TIMEOUT_SECONDS,
+                )
+        except (asyncio.TimeoutError, anthropic.APITimeoutError):
+            raise HTTPException(status_code=504, detail="Tempo OCR esaurito, riprova più tardi") from None
+        except anthropic.RateLimitError:
+            raise HTTPException(status_code=429, detail="Servizio OCR temporaneamente in quota") from None
+        except Exception:
+            raise HTTPException(status_code=502, detail="Servizio OCR temporaneamente non disponibile") from None
 
     try:
-        import anthropic
-        client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
-        message = client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=2048,
-            messages=[{
-                "role": "user",
-                "content": [
-                    content_block,
-                    {"type": "text", "text": PARSE_PROMPT},
-                ],
-            }],
-        )
-        raw_text = message.content[0].text.strip()
-        # Rimuove eventuale markdown ```json ... ```
+        if message.stop_reason != "end_turn":
+            raise ValueError("Risposta incompleta")
+        raw_text = "".join(block.text for block in message.content if block.type == "text").strip()
         if raw_text.startswith("```"):
-            raw_text = raw_text.split("```")[1]
-            if raw_text.startswith("json"):
-                raw_text = raw_text[4:]
-        parsed = json.loads(raw_text)
-    except json.JSONDecodeError as e:
-        raise HTTPException(status_code=422, detail=f"Risposta AI non parsificabile: {e}")
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Errore AI: {e}")
+            lines = raw_text.splitlines()
+            if lines[-1].strip() != "```":
+                raise ValueError("Risposta incompleta")
+            raw_text = "\n".join(lines[1:-1])
+        parsed = ReceiptData.model_validate(json.loads(raw_text))
+    except (ValueError, TypeError, AttributeError, ValidationError):
+        raise HTTPException(status_code=502, detail="Risposta OCR non valida") from None
 
-    items = parsed.get("items") or []
-    real_items = [it for it in items if not it.get("is_discount")]
-
-    # Match prodotti nel DB (fuzzy sul nome)
+    # Solo anteprima e match sul catalogo pubblico: nessun accesso allo storico.
     matched = []
-    for item in real_items:
-        name = (item.get("name") or "").strip()
-        if not name:
+    for item in parsed.items:
+        if item.is_discount:
             continue
-
-        row = await db.execute(
+        result = await db.execute(
             text("""
                 SELECT id, name, brand, image_url, barcode
                 FROM products
@@ -167,53 +168,24 @@ async def parse_receipt(
                 ORDER BY similarity(name, :q) DESC
                 LIMIT 1
             """),
-            {"q": name, "q_like": f"%{name[:20]}%"},
+            {"q": item.name, "q_like": f"%{item.name[:20]}%"},
         )
-        match = row.mappings().first()
-
-        matched.append({
-            **item,
-            "matched_product": dict(match) if match else None,
-        })
-
-    # Persistenza nello storico spese: solo se e' stata passata un'email.
-    purchase_id: Optional[str] = None
-    persist_items = [
-        {
-            "name":       (it.get("name") or "").strip(),
-            "quantity":   it.get("quantity"),
-            "unit_price": it.get("unit_price"),
-            "line_total": it.get("total_price"),
-        }
-        for it in real_items
-        if (it.get("name") or "").strip()
-    ]
-    if persist_email and persist_items:
-        try:
-            created = await insert_purchase(
-                db,
-                email=persist_email,
-                items=persist_items,
-                chain_slug=await _resolve_chain_slug(db, parsed.get("store_chain")),
-                purchase_date=_parse_date(parsed.get("purchase_date")),
-                total=parsed.get("total_amount"),
-                source="receipt",
-                raw=parsed,
-            )
-            purchase_id = created["id"]
-        except Exception:
-            # Un errore di scrittura non deve far perdere l'OCR appena pagato:
-            # rispondiamo con i dati parsati e purchase_id a null.
-            await db.rollback()
-            purchase_id = None
-
+        match = result.mappings().first()
+        matched.append({**item.model_dump(), "matched_product": dict(match) if match else None})
     return {
-        "store_name":    parsed.get("store_name"),
-        "store_address": parsed.get("store_address"),
-        "store_chain":   parsed.get("store_chain"),
-        "purchase_date": parsed.get("purchase_date"),
-        "total_amount":  parsed.get("total_amount"),
-        "items":         matched,
-        "items_count":   len(matched),
-        "purchase_id":   purchase_id,
+        **parsed.model_dump(exclude={"items"}),
+        "items": matched,
+        "items_count": len(matched),
+        "purchase_id": None,
     }
+
+
+@router.post("/parse", dependencies=[Depends(require_cloud_ocr)])
+async def parse_receipt(
+    file: UploadFile = File(...),
+    email: Optional[str] = Form(None),
+    db: AsyncSession = Depends(get_db),
+):
+    require_cloud_ocr()
+    # Email legacy accettata per compatibilità, mai usata per identità o salvataggio.
+    return await _parse_cloud_receipt(file, db)

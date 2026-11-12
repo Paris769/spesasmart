@@ -15,12 +15,14 @@ import logging
 import re
 import time
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from app.core.config import settings
 
-router = APIRouter(prefix="/agent", tags=["agent"])
+from app.core.feature_gates import block_personal_features
+
+router = APIRouter(prefix="/agent", tags=["agent"], dependencies=[Depends(block_personal_features)])
 logger = logging.getLogger("spesasmart.agent_ai")
 
 MODEL_ID = "claude-haiku-4-5"

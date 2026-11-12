@@ -121,15 +121,8 @@ async def dedup(conn: asyncpg.Connection, apply: bool = False) -> int:
     if not products:
         return 0
 
-    counts = {
-        r["product_id"]: r["c"]
-        for r in await conn.fetch(
-            "SELECT product_id, COUNT(*) AS c FROM prices GROUP BY product_id"
-        )
-    }
     for p in products:
         p["_ean"] = canonical_ean(p["barcode"])
-        p["_price_count"] = counts.get(p["id"], 0)
 
     uf = _UnionFind()
     for p in products:
@@ -184,6 +177,22 @@ async def dedup(conn: asyncpg.Connection, apply: bool = False) -> int:
     if not merges:
         log.info("Nessun duplicato da unire.")
         return 0
+
+    # Il conteggio serve solo alla scelta del superstite dei gruppi candidati.
+    # Senza merge non leggiamo prices, nemmeno in dry-run.
+    involved_ids = [p["id"] for group in merges for p in group]
+    counts = {
+        r["product_id"]: r["c"]
+        for r in await conn.fetch(
+            """SELECT product_id, COUNT(*) AS c FROM prices
+               WHERE product_id = ANY($1::uuid[])
+               GROUP BY product_id""",
+            involved_ids,
+        )
+    }
+    for group in merges:
+        for p in group:
+            p["_price_count"] = counts.get(p["id"], 0)
 
     fk_cols = await _fk_columns(conn)
     log.info("Foreign key verso products: %s", fk_cols)

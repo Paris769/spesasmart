@@ -31,9 +31,10 @@ unit/unit_quantity derivati dalla pezzatura. Il flag è separato da --apply:
 senza --apply mostra solo l'anteprima.
 
 store_id: lo store "nazionale" virtuale della catena (external_id
-'<slug>-online' / '<slug>-offerte' / 'md-pv-1'); in mancanza (es. Eurospin)
+'<slug>-online' / '<slug>-offerte'); in mancanza (es. Eurospin)
 il prezzo nazionale è replicato su un campione di store fisici attivi
 (--store-limit, stesso approccio e ordinamento di eurospin_spider).
+MD fa eccezione: solo md-pv-1, con provenienza PV esplicita nel feed.
 
 Uso:
     python -m scraping.flyers.load out/eurospin/<data>/matched.json            # dry-run
@@ -55,6 +56,7 @@ import asyncpg
 
 from ..aliases import resolve_existing
 from ..ean import canonical_ean, normalize_quantity
+from ..spiders.md_spider import REFERENCE_PV_ID, STORE_EXTERNAL_PREFIX
 from .match import db_url
 
 logging.basicConfig(
@@ -164,8 +166,14 @@ def parse_date(raw) -> date | None:
 async def national_store_ids(
     conn: asyncpg.Connection, chain: str, store_limit: int
 ) -> list[str]:
-    """Store 'nazionale' virtuale della catena (online/offerte/md-pv-1);
-    in mancanza, un campione di store fisici attivi (volantino nazionale)."""
+    """Per MD usa solo il PV della variante acquisita, senza ripiego nazionale."""
+    if chain == "md":
+        rows = await conn.fetch(
+            """SELECT s.id FROM stores s JOIN chains c ON c.id = s.chain_id
+               WHERE c.slug = $1 AND s.external_id = $2 AND s.is_active = TRUE""",
+            chain, f"{STORE_EXTERNAL_PREFIX}-{REFERENCE_PV_ID}",
+        )
+        return [str(row["id"]) for row in rows]
     row = await conn.fetchrow(
         """
         SELECT s.id, s.external_id
@@ -175,7 +183,7 @@ async def national_store_ids(
           AND s.is_active = TRUE
           AND (s.external_id LIKE '%-online'
                OR s.external_id LIKE '%-offerte'
-               OR s.external_id = 'md-pv-1')
+              )
         ORDER BY (s.external_id LIKE '%-online') DESC, s.external_id
         LIMIT 1
         """,
@@ -501,6 +509,11 @@ async def run(args: argparse.Namespace) -> None:
     if chain == "mock":
         chain = "lidl"  # la fixture mock simula un volantino Lidl
     matches = data.get("matches", [])
+    if chain == "md" and (not matches or any(
+        str(m.get("flyer_item", {}).get("pv_id", "")) != REFERENCE_PV_ID
+        for m in matches
+    )):
+        sys.exit("MD: provenienza del PV di riferimento assente o diversa, nessuna scrittura")
     today = date.today()
 
     # ── Gate: match rate ──

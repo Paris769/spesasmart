@@ -8,6 +8,9 @@ import { useAppStore } from "@/lib/store";
 import PriceCard from "@/components/ui/PriceCard";
 import AvvisoConfrontoMisto from "@/components/ui/AvvisoConfrontoMisto";
 
+import BarcodeCamera from "@/components/scanner/BarcodeCamera";
+import { RECEIPT_ACCEPT, RECEIPT_FORMATS, receiptFileError } from "@/components/scanner/receipt-file";
+
 type Tab = "barcode" | "scontrino";
 
 export default function ScannerPage() {
@@ -49,29 +52,42 @@ function BarcodeTab({ location, radiusKm }: { location: any; radiusKm: number })
   const [result, setResult] = useState<any>(null);
   const [loading, setLoading] = useState(false);
 
-  const doScan = async (bc: string) => {
-    if (!location) return alert("Attiva prima la posizione");
+  const [error, setError] = useState<string | null>(null);
+  const [resultBarcode, setResultBarcode] = useState("");
+  const scanningRef = useRef(false);
+
+  const doScan = async (value: string) => {
+    const bc = value.trim();
+    if (!bc || scanningRef.current) return;
+    setBarcode(bc);
+    setResult(null);
+    setError(null);
+    if (!location) {
+      setError("Attiva prima la posizione per cercare i prezzi.");
+      return;
+    }
+    scanningRef.current = true;
     setLoading(true);
     try {
       const data = await scanBarcode(bc, location.lat, location.lng, radiusKm);
       setResult(data);
+      setResultBarcode(bc);
+    } catch {
+      setError("Ricerca non riuscita. Controlla il codice e riprova.");
     } finally {
+      scanningRef.current = false;
       setLoading(false);
     }
   };
 
   return (
     <>
-      <div className="bg-white border-2 border-dashed border-gray-300 rounded-xl p-8 text-center">
-        <p className="text-4xl mb-2">📷</p>
-        <p className="text-sm text-gray-500 mb-1">
-          Inquadra il barcode con la fotocamera oppure inseriscilo manualmente
-        </p>
-        <p className="text-xs text-gray-400">(Fotocamera nativa disponibile nell'app mobile)</p>
-      </div>
+      <BarcodeCamera onDetected={(bc) => void doScan(bc)} disabled={loading} />
 
       <div className="flex gap-2">
         <input
+          aria-label="Barcode manuale"
+          inputMode="numeric"
           value={barcode}
           onChange={(e) => setBarcode(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && barcode && doScan(barcode)}
@@ -80,17 +96,23 @@ function BarcodeTab({ location, radiusKm }: { location: any; radiusKm: number })
         />
         <button
           onClick={() => doScan(barcode)}
-          disabled={!barcode || loading}
+          disabled={!barcode.trim() || loading}
           className="bg-primary text-white px-4 rounded-xl font-medium disabled:opacity-50"
         >
           Cerca
         </button>
       </div>
 
+      {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
       {loading && <p className="text-center text-gray-500">Ricerca in corso…</p>}
 
       {result && (
         <div className="flex flex-col gap-3">
+          {!result.product && (
+            <p role="status" className="text-center text-gray-600 py-4">
+              {result.message || "Barcode non presente nel catalogo."}
+            </p>
+          )}
           {result.product && (
             <div className="flex items-center gap-3 bg-white border rounded-xl p-4">
               {result.product.image_url && (
@@ -127,7 +149,7 @@ function BarcodeTab({ location, radiusKm }: { location: any; radiusKm: number })
 
           {result.product && (
             <PriceSubmitForm
-              barcode={barcode}
+              barcode={resultBarcode}
               location={location}
               radiusKm={radiusKm}
             />
@@ -284,9 +306,19 @@ function ScontrinoTab() {
   const [preview, setPreview] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
+  useEffect(() => () => { if (preview) URL.revokeObjectURL(preview); }, [preview]);
+
   const handleFile = async (file: File) => {
+    if (loading) return;
     setError(null);
     setResult(null);
+    setPreview(null);
+    if (inputRef.current) inputRef.current.value = "";
+    const validationError = receiptFileError(file);
+    if (validationError) {
+      setError(validationError);
+      return;
+    }
     if (file.type.startsWith("image/")) {
       setPreview(URL.createObjectURL(file));
     } else {
@@ -327,7 +359,7 @@ function ScontrinoTab() {
               Carica una foto dello scontrino
             </p>
             <p className="text-xs text-gray-400">
-              JPEG, PNG, WEBP o PDF · max 10 MB · trascina o clicca
+              {RECEIPT_FORMATS} · trascina o clicca
             </p>
           </>
         )}
@@ -335,7 +367,8 @@ function ScontrinoTab() {
       <input
         ref={inputRef}
         type="file"
-        accept="image/jpeg,image/png,image/webp,application/pdf"
+        accept={RECEIPT_ACCEPT}
+        disabled={loading}
         className="hidden"
         onChange={(e) => e.target.files?.[0] && handleFile(e.target.files[0])}
       />

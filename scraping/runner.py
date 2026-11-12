@@ -110,6 +110,8 @@ async def ensure_schema(conn: asyncpg.Connection) -> None:
     await conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_prices_source ON prices(source)"
     )
+    # Nome canonico condiviso con init.sql; il vecchio idx_prices_product_store
+    # si gestisce solo con la procedura manuale in infra/indici_prezzi.md.
     await conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_prices_current_product_store "
         "ON prices(product_id, store_id) WHERE is_current = TRUE"

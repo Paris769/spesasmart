@@ -22,5 +22,9 @@ def create_access_token(subject: str) -> str:
 
 
 def decode_token(token: str) -> str:
-    payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM])
-    return payload["sub"]
+    payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM],
+                         options={"require_exp": True, "require_sub": True})
+    subject = payload["sub"]
+    if not isinstance(subject, str) or not subject.strip():
+        raise ValueError("Identità token non valida")
+    return subject

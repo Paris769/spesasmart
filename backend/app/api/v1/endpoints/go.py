@@ -30,8 +30,18 @@ async def go(
     pid: str | None = Query(None),
     db: AsyncSession = Depends(get_db),
 ):
-    parsed = urlparse(u)
-    if parsed.scheme not in ("http", "https") or not is_allowed_host(parsed.hostname):
+    try:
+        parsed = urlparse(u)
+        allowed = (
+            parsed.scheme in ("http", "https")
+            and parsed.username is None and parsed.password is None
+            and is_allowed_host(parsed.hostname)
+            and parsed.port in (None, 80, 443)
+            and not any(ord(char) < 32 or char == "\\" for char in u)
+        )
+    except ValueError:
+        allowed = False
+    if not allowed:
         return JSONResponse({"detail": "destinazione non consentita"}, status_code=400)
 
     # Tracciamento click (fire-and-forget): non deve mai bloccare il redirect.

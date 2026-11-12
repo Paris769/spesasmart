@@ -20,7 +20,9 @@ from app.core.freshness import fresh_price_sql
 from app.core.price_origin import descrizione_di, origine_di
 from app.db.session import get_db
 
-router = APIRouter(prefix="/watches", tags=["watches"])
+from app.core.feature_gates import block_personal_features
+
+router = APIRouter(prefix="/watches", tags=["watches"], dependencies=[Depends(block_personal_features)])
 
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
 MAX_WATCHES_PER_EMAIL = 20

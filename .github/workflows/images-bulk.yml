@@ -21,6 +21,13 @@ on:
         default: "1400"
         type: string
 
+# Un workflow scrittore alla volta, inclusi Guardian e gli avvii manuali.
+# La coda conserva fino a 100 run in attesa senza sostituire il precedente.
+concurrency:
+  group: spesasmart-db-writers
+  cancel-in-progress: false
+  queue: max
+
 jobs:
   enrich:
     name: Shard ${{ matrix.shard }}
