@@ -25,8 +25,11 @@ export default function ProductPicker({ placeholder, onPickProduct, onPickGeneri
   const [text, setText] = useState("");
   const [suggestions, setSuggestions] = useState<Product[]>([]);
   const [searching, setSearching] = useState(false);
+  // Messaggio sotto il campo quando "+"/Invio non puo' aggiungere subito.
+  const [hint, setHint] = useState<string | null>(null);
 
   useEffect(() => {
+    setHint(null);
     const term = text.trim();
     if (term.length < 2) {
       setSuggestions([]);
@@ -63,6 +66,23 @@ export default function ProductPicker({ placeholder, onPickProduct, onPickGeneri
     setSuggestions([]);
   };
 
+  // "+" e Invio: la ricerca impiega secondi, e chi preme subito finiva con
+  // una "ricerca generica" anche quando il catalogo aveva il prodotto. Se ci
+  // sono (o stanno arrivando) prodotti veri, si chiede di sceglierne uno; la
+  // ricerca generica resta disponibile, ma solo come scelta esplicita.
+  const addFromInput = () => {
+    if (text.trim().length < 2) return;
+    if (searching) {
+      setHint("Sto cercando il prodotto nel catalogo: sceglilo dall'elenco appena compare.");
+      return;
+    }
+    if (suggestions.some(hasProductPrice)) {
+      setHint("Scegli il prodotto esatto dall'elenco qui sotto, oppure usa la ricerca generica in fondo.");
+      return;
+    }
+    pickGeneric();
+  };
+
   const pickProduct = (product: Product) => {
     if (!hasProductPrice(product)) return;
     onPickProduct(product);
@@ -76,18 +96,20 @@ export default function ProductPicker({ placeholder, onPickProduct, onPickGeneri
         <input
           value={text}
           onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && pickGeneric()}
+          onKeyDown={(e) => e.key === "Enter" && addFromInput()}
           className="flex-1 border-2 border-stone-200 focus:border-primary rounded-xl px-3 py-2 text-sm outline-none"
           placeholder={placeholder || "Aggiungi prodotto, es. latte"}
         />
         <button
-          onClick={pickGeneric}
+          onClick={addFromInput}
           className="w-11 rounded-xl bg-stone-900 text-white grid place-items-center"
-          aria-label="Aggiungi come ricerca generica"
+          aria-label="Aggiungi prodotto"
         >
           <Plus size={18} />
         </button>
       </div>
+
+      {hint && <p className="text-[12px] font-medium text-amber-800">{hint}</p>}
 
       {text.trim().length >= 2 && (searching || suggestions.length > 0) && (
         <div className="absolute z-20 top-[calc(100%+4px)] left-0 right-0 bg-white border border-stone-200 rounded-xl shadow-float overflow-hidden max-h-[56vh] overflow-y-auto">
