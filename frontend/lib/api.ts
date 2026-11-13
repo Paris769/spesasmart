@@ -246,6 +246,29 @@ export const getNearbyStores = (lat: number, lng: number, radiusKm: number) =>
     .get<Store[]>("/stores/nearby", { params: { lat, lng, radius_km: radiusKm } })
     .then((r) => r.data);
 
+export interface NearbyChain {
+  slug: string;
+  name: string;
+  stores: number;
+  nearest_km: number;
+  nearest_name: string | null;
+  nearest_address: string | null;
+  /** Che prezzo ha l'app per questa catena. */
+  prezzi: "online" | "negozio" | "offerte" | null;
+}
+
+export interface NearbySummary {
+  radius_km: number;
+  chains: NearbyChain[];
+  /** Catene di cui l'app conosce solo la spesa online, senza negozi in elenco qui. */
+  online_only: { slug: string; name: string }[];
+}
+
+export const getNearbySummary = (lat: number, lng: number, radiusKm: number) =>
+  api
+    .get<NearbySummary>("/stores/nearby-summary", { params: { lat, lng, radius_km: radiusKm } })
+    .then((r) => r.data);
+
 export const scanBarcode = (barcode: string, lat: number, lng: number, radiusKm: number) =>
   api
     .get(`/scan/${barcode}`, { params: { lat, lng, radius_km: radiusKm } })

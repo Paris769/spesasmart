@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import dynamic from "next/dynamic";
 import { useAppStore, AreaPoint } from "@/lib/store";
+import NearbyStores from "@/components/ui/NearbyStores";
 
 const MapView = dynamic(() => import("@/components/ui/MapView"), { ssr: false });
 
@@ -130,6 +131,15 @@ export default function LocationBar() {
           ))}
         </div>
       </div>
+
+      {location && (
+        <NearbyStores
+          lat={location.lat}
+          lng={location.lng}
+          radiusKm={radiusKm}
+          areaAttiva={!!searchArea}
+        />
+      )}
 
       {(!location || locationError) && (
         <div className="bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 text-sm text-amber-800">

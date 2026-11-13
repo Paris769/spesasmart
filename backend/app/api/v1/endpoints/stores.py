@@ -80,6 +80,87 @@ async def get_nearby_stores(
     return [dict(r) for r in rows]
 
 
+# Che prezzo ha l'app per ciascuna catena (vedi app/core/price_origin.py, che
+# lo decide riga per riga dalla sorgente): qui serve per dire all'utente, prima
+# di cercare, se il negozio sotto casa avra' il prezzo di scaffale, quello della
+# spesa online o solo le offerte.
+_PREZZI_PER_CATENA = {
+    "esselunga": "online", "carrefour": "online", "conad": "online",
+    "coop": "online", "pam": "online",
+    "famila": "online", "italmark": "online", "ilgigante": "online",  # CosiComodo
+    "eurospin": "negozio",
+    "iper": "offerte", "md": "offerte", "lidl": "offerte",
+    "aldi": "offerte", "penny": "offerte",
+}
+
+
+# NB: dichiarato PRIMA di /{store_id}, altrimenti "nearby-summary" verrebbe
+# interpretato come store_id.
+@router.get("/nearby-summary")
+async def get_nearby_summary(
+    response: Response,
+    lat: float = Query(..., ge=-90, le=90),
+    lng: float = Query(..., ge=-180, le=180),
+    radius_km: float = Query(5.0, ge=0.5, le=50),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Supermercati in zona, per catena: quanti punti vendita fisici nel raggio e
+    il piu' vicino. /nearby si ferma a 50 negozi e a 20 km li taglierebbe;
+    qui si conta tutto, leggendo solo stores (mai prices).
+
+    Le catene di cui l'app conosce solo la spesa online e che non hanno punti
+    vendita in elenco nella zona (oggi Esselunga e Carrefour non ne hanno
+    nessuno) vanno a parte: dire "0 negozi Esselunga" a Milano sarebbe falso.
+    """
+    response.headers["Cache-Control"] = "public, max-age=600"
+    params = {"lat": lat, "lng": lng, "radius_m": radius_km * 1000}
+    result = await db.execute(
+        text("""
+            WITH vicini AS (
+                SELECT c.slug, c.name AS chain_name, s.name, s.address, s.city,
+                       ST_Distance(s.coordinates::geography,
+                                   ST_Point(:lng, :lat)::geography) / 1000 AS km
+                FROM stores s
+                JOIN chains c ON c.id = s.chain_id
+                WHERE s.is_active
+                  AND s.external_id NOT LIKE '%-online'
+                  AND s.external_id NOT LIKE '%-offerte'
+                  AND ST_DWithin(s.coordinates::geography,
+                                 ST_Point(:lng, :lat)::geography, :radius_m)
+            )
+            SELECT slug, chain_name, COUNT(*) AS stores,
+                   ROUND(MIN(km)::numeric, 2) AS nearest_km,
+                   (ARRAY_AGG(name ORDER BY km))[1] AS nearest_name,
+                   (ARRAY_AGG(COALESCE(address, city) ORDER BY km))[1] AS nearest_address
+            FROM vicini
+            GROUP BY slug, chain_name
+            ORDER BY MIN(km)
+        """),
+        params,
+    )
+    chains = [
+        {
+            "slug": r["slug"],
+            "name": r["chain_name"],
+            "stores": int(r["stores"]),
+            "nearest_km": float(r["nearest_km"]),
+            "nearest_name": r["nearest_name"],
+            "nearest_address": r["nearest_address"],
+            "prezzi": _PREZZI_PER_CATENA.get(r["slug"]),
+        }
+        for r in result.mappings().all()
+    ]
+    in_zona = {c["slug"] for c in chains}
+    names = await db.execute(text("SELECT slug, name FROM chains ORDER BY name"), {})
+    online_only = [
+        {"slug": r["slug"], "name": r["name"]}
+        for r in names.mappings().all()
+        if _PREZZI_PER_CATENA.get(r["slug"]) == "online" and r["slug"] not in in_zona
+    ]
+    return {"radius_km": radius_km, "chains": chains, "online_only": online_only}
+
+
 # NB: dichiarato PRIMA di /{store_id}, altrimenti "coverage" verrebbe
 # interpretato come store_id.
 @router.get("/coverage")
