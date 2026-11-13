@@ -1,8 +1,10 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import { useAppStore, AreaPoint } from "@/lib/store";
 import NearbyStores from "@/components/ui/NearbyStores";
+import LocationHelp from "@/components/ui/LocationHelp";
+import { geocodeAddress } from "@/lib/location";
 
 const MapView = dynamic(() => import("@/components/ui/MapView"), { ssr: false });
 
@@ -21,12 +23,23 @@ export default function LocationBar() {
   const [showMap, setShowMap] = useState(false);
   const [locating, setLocating] = useState(false);
   const [locationError, setLocationError] = useState<string | null>(null);
+  // Permesso negato (1) o posizione del sistema spenta (2): servono istruzioni.
+  const [blocked, setBlocked] = useState(false);
+  const [address, setAddress] = useState("");
+  const [geocoding, setGeocoding] = useState(false);
+  const [addressError, setAddressError] = useState<string | null>(null);
+  // Una scelta esplicita (citta' o indirizzo) vince sul GPS silenzioso
+  // dell'avvio, che puo' rispondere qualche secondo dopo.
+  const manualChoice = useRef(false);
   const [drawMode, setDrawMode] = useState(false);
   const [draftArea, setDraftArea] = useState<AreaPoint[]>([]);
 
   const chooseCity = (city: (typeof CITY_PRESETS)[number]) => {
+    manualChoice.current = true;
     setLocation({ lat: city.lat, lng: city.lng, label: city.label });
+    setSearchArea(null); // l'area disegnata era intorno alla posizione precedente
     setLocationError(null);
+    setBlocked(false);
     setShowMap(false);
   };
 
@@ -43,6 +56,8 @@ export default function LocationBar() {
 
     navigator.geolocation.getCurrentPosition(
       (pos) => {
+        if (silent && manualChoice.current) return;
+        if (!silent) manualChoice.current = false;
         setLocation({
           lat: pos.coords.latitude,
           lng: pos.coords.longitude,
@@ -50,12 +65,20 @@ export default function LocationBar() {
         });
         setLocating(false);
         setLocationError(null);
+        setBlocked(false);
       },
       (err) => {
         console.warn("Geolocalizzazione fallita:", err.message);
         setLocating(false);
         if (!silent) {
-          setLocationError("Posizione non disponibile. Scegli una citta qui sotto.");
+          setBlocked(err.code === err.PERMISSION_DENIED || err.code === err.POSITION_UNAVAILABLE);
+          setLocationError(
+            err.code === err.PERMISSION_DENIED
+              ? "Il browser ha bloccato la posizione. Scrivi il tuo indirizzo o CAP, scegli una citta, oppure sbloccala con le istruzioni qui sotto."
+              : err.code === err.POSITION_UNAVAILABLE
+                ? "Il dispositivo non trova la posizione (localizzazione spenta?). Scrivi il tuo indirizzo o CAP, oppure scegli una citta."
+                : "La posizione ci sta mettendo troppo. Riprova, scrivi il tuo indirizzo o CAP, oppure scegli una citta."
+          );
         }
       },
       { timeout: 10000, maximumAge: 60000 }
@@ -68,6 +91,24 @@ export default function LocationBar() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const searchAddress = async () => {
+    setGeocoding(true);
+    setAddressError(null);
+    try {
+      const found = await geocodeAddress(address);
+      manualChoice.current = true;
+      setLocation(found);
+      setSearchArea(null);
+      setLocationError(null);
+      setBlocked(false);
+      setAddress("");
+    } catch (e) {
+      setAddressError(e instanceof Error ? e.message : "Indirizzo non trovato.");
+    } finally {
+      setGeocoding(false);
+    }
+  };
 
   const startDrawing = () => {
     setDraftArea([]);
@@ -143,7 +184,37 @@ export default function LocationBar() {
 
       {(!location || locationError) && (
         <div className="bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 text-sm text-amber-800">
-          <p className="font-medium">{locationError || "Se il browser non trova la posizione, scegli una citta."}</p>
+          <p className="font-medium">{locationError || "Se il browser non trova la posizione, scrivi il tuo indirizzo o scegli una citta."}</p>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              searchAddress();
+            }}
+            className="flex gap-2 mt-2"
+          >
+            <input
+              value={address}
+              onChange={(e) => setAddress(e.target.value)}
+              placeholder="Indirizzo o CAP, es. Via Torino 10 Milano"
+              aria-label="Il tuo indirizzo o CAP"
+              className="flex-1 min-w-0 px-3 py-1.5 rounded-lg bg-white border border-amber-200 text-stone-800 outline-none focus:border-primary"
+            />
+            <button
+              type="submit"
+              disabled={geocoding || address.trim().length < 3}
+              className="px-3 py-1.5 rounded-lg bg-primary text-white disabled:opacity-50"
+            >
+              {geocoding ? "Cerco..." : "Cerca"}
+            </button>
+          </form>
+          {addressError && <p className="mt-1 text-[12px] text-red-700">{addressError}</p>}
+          <p className="mt-1 text-[11px] text-amber-700">
+            Il testo che scrivi viene cercato con{" "}
+            <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer" className="underline">
+              © OpenStreetMap contributors
+            </a>
+            . La posizione trovata resta su questo dispositivo e serve a cercare i negozi vicini.
+          </p>
           <div className="flex flex-wrap gap-2 mt-2">
             {CITY_PRESETS.map((city) => (
               <button
@@ -155,6 +226,7 @@ export default function LocationBar() {
               </button>
             ))}
           </div>
+          {blocked && <LocationHelp />}
         </div>
       )}
 
