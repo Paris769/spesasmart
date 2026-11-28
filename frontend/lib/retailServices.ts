@@ -21,7 +21,8 @@ export const RETAIL_SERVICE_CONFIG: RetailServiceConfig[] = [
   {
     chainSlug: "esselunga",
     chainName: "Esselunga",
-    deliveryMin: 40,
+    // FAQ spesa online, lette il 2026-11-28 (backend/app/core/servizi_catene.py).
+    deliveryMin: 60,
     pickupMin: 40,
     services: ["delivery", "pickup", "courier_pickup"],
     pickupDelegate: {
@@ -35,8 +36,9 @@ export const RETAIL_SERVICE_CONFIG: RetailServiceConfig[] = [
   {
     chainSlug: "carrefour",
     chainName: "Carrefour",
-    deliveryMin: null,
-    pickupMin: null,
+    // CGV art. 2.3 e 7.2, lette il 2026-11-28.
+    deliveryMin: 35,
+    pickupMin: 25,
     services: ["delivery", "pickup", "courier_pickup"],
     pickupDelegate: {
       enabled: true,

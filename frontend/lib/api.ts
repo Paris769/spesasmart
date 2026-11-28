@@ -347,6 +347,54 @@ export interface QuickStore {
   avviso?: string | null;
 }
 
+export type ModalitaOnline = "ritiro" | "consegna";
+
+export interface PianoNettoNegozio {
+  store_id: string;
+  store_name: string | null;
+  chain_name: string | null;
+  chain_slug: string | null;
+  is_online: boolean;
+  distance_km: number | null;
+  /** "negozio" = si compra alla cassa; "ritiro"/"consegna" = spesa online. */
+  modalita: "negozio" | ModalitaOnline;
+  voci: number[];
+  prodotti: number;
+  minimo: number | null;
+  sotto_minimo: boolean;
+  mancano_al_minimo: number | null;
+  /** null = costo di ritiro/consegna non noto per questa catena. */
+  costo_servizio: number | null;
+  costi_noti: boolean;
+  fonte_costi: string | null;
+  costi_verificati: boolean | null;
+}
+
+export interface PianoNettoOpzione {
+  negozi: PianoNettoNegozio[];
+  coperte: number;
+  prodotti: number;
+  costi_servizio: number;
+  totale: number;
+  costi_noti: boolean;
+  ordinabile: boolean;
+  mancanti: string[];
+}
+
+export interface PianoNetto {
+  modalita_online: ModalitaOnline;
+  max_negozi: number;
+  soglia_eur: number;
+  soglia_pct: number;
+  soglia_applicata: number | null;
+  consigliato: "singolo" | "diviso" | null;
+  singolo: PianoNettoOpzione | null;
+  diviso: PianoNettoOpzione | null;
+  risparmio_netto: number | null;
+  risparmio_solo_prodotti: boolean;
+  messaggio: string;
+}
+
 export interface QuickOptimizeResult {
   n_items: number;
   n_findable: number;
@@ -376,6 +424,9 @@ export interface QuickOptimizeResult {
     }[];
   };
   not_found: string[];
+  /** Piano "1+1" con costi veri, per ritiro e per consegna. Opzionale: i
+   *  backend precedenti non lo inviano. */
+  piano_netto?: Record<ModalitaOnline, PianoNetto>;
   /** Avviso sul confronto fra i totali (tutto da un negozio contro lo split):
    *  `savings_vs_single` e' una differenza fra due somme che possono avere
    *  natura diversa. Il backend lo manda solo quando il confronto e'

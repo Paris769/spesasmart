@@ -419,7 +419,37 @@ async def build_store_plan(db: AsyncSession, args: dict) -> dict:
         }
 
     multi = out.get("multi_store") or {}
+
+    def _piano_brief(p: Any) -> Optional[dict]:
+        if not isinstance(p, dict):
+            return None
+        return {
+            "negozi": [
+                {"nome": _safe_text(n.get("chain_name") or n.get("store_name"), 60),
+                 "modalita": n.get("modalita"), "prodotti": _num(n.get("prodotti")),
+                 "costo_servizio": _num(n.get("costo_servizio")),
+                 "sotto_minimo": bool(n.get("sotto_minimo"))}
+                for n in (p.get("negozi") or [])[:3] if isinstance(n, dict)
+            ],
+            "totale": _num(p.get("totale")),
+            "coperte": p.get("coperte"),
+        }
+
+    # Il consiglio va dato su piano_netto (minimi e costi di ritiro/consegna
+    # inclusi), non su multi_store.savings_vs_single, che li ignora.
+    piano_netto = {}
+    for modalita, p in (out.get("piano_netto") or {}).items():
+        if isinstance(p, dict):
+            piano_netto[modalita] = {
+                "consigliato": p.get("consigliato"),
+                "messaggio": _safe_text(p.get("messaggio"), 300),
+                "risparmio_netto": _num(p.get("risparmio_netto")),
+                "singolo": _piano_brief(p.get("singolo")),
+                "diviso": _piano_brief(p.get("diviso")),
+            }
     model_view = {
+        "piano_netto": piano_netto,
+        "nota": "Per dire dove conviene usa piano_netto: multi_store ignora minimi d'ordine e costi di consegna.",
         "n_items": out.get("n_items"),
         "n_findable": out.get("n_findable"),
         "strategy": out.get("strategy"),

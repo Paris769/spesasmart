@@ -18,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import PurchasePlan from "@/components/ui/PurchasePlan";
+import PianoNetto from "@/components/ui/PianoNetto";
 import RebuildResult from "@/components/ui/RebuildResult";
 import { useAppStore } from "@/lib/store";
 import { DEFAULT_LOCATION, requestBrowserLocation } from "@/lib/location";
@@ -634,6 +635,7 @@ export default function AssistantBox({ defaultOpen = false }: { defaultOpen?: bo
         {rebuildItems && rebuildItems.length > 0 && turn.rebuild && (
           <RebuildResult data={turn.rebuild} />
         )}
+        {plan && <PianoNetto result={plan} />}
         {plan && <PurchasePlan result={plan} />}
         {turn.needs && renderNeeds(turn.needs, turn.source)}
       </div>

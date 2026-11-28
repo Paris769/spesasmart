@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import LocationBar from "@/components/ui/LocationBar";
 import PurchasePlan from "@/components/ui/PurchasePlan";
+import PianoNetto from "@/components/ui/PianoNetto";
 import ChainCoverageBanner from "@/components/ui/ChainCoverageBanner";
 import {
   optimizeQuick,
@@ -278,7 +279,8 @@ export default function AgentePage() {
   }, [suggestionTerm, resolvingItem, location, radiusKm]);
 
   const estimatedMode = useMemo(() => {
-    if (!result?.best_single) return null;
+    // Con il piano "1+1" il riepilogo lo da' PianoNetto, con i costi veri.
+    if (!result?.best_single || result.piano_netto) return null;
     const multiSavings = result.multi_store?.savings_vs_single || 0;
     return multiSavings > 0
       ? `Dividendo su piu negozi risparmi EUR ${multiSavings.toFixed(2)}`
@@ -790,6 +792,7 @@ export default function AgentePage() {
         </div>
       ) : null}
 
+      {result && <PianoNetto result={result} />}
       {result && <PurchasePlan result={result} />}
 
       <section className="rounded-card border border-stone-200 bg-white p-4 flex gap-2 text-[12px] text-stone-500">

@@ -140,7 +140,11 @@ function supportsService(store: PlanStore, service: FulfillmentMode) {
 
 export default function PurchasePlan({ result }: { result: QuickOptimizeResult }) {
   const { single, multi } = useMemo(() => buildPlans(result), [result]);
-  const hasMulti = (result.multi_store?.savings_vs_single || 0) > 0 && multi.length > 0;
+  // Con il piano netto la divisione la propone PianoNetto, con minimi e costi
+  // di ritiro/consegna: la divisione golosa qui sotto li ignora e mostrerebbe
+  // un risparmio che la stessa pagina ha appena detto di non valere.
+  const hasMulti =
+    !result.piano_netto && (result.multi_store?.savings_vs_single || 0) > 0 && multi.length > 0;
 
   // Confronto misto, calcolato sulle voci dei piani che l'utente VEDE qui:
   // sono le stesse voci che compongono i due totali messi a confronto da

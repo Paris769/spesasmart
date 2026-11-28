@@ -16,6 +16,7 @@ import { useAppStore } from "@/lib/store";
 import { DEFAULT_LOCATION } from "@/lib/location";
 import LocationBar from "@/components/ui/LocationBar";
 import PurchasePlan from "@/components/ui/PurchasePlan";
+import PianoNetto from "@/components/ui/PianoNetto";
 import ProductPicker from "@/components/ui/ProductPicker";
 import {
   CalendarClock,
@@ -396,7 +397,9 @@ export default function ListaPage() {
   );
 
   const planSummary = useMemo(() => {
+    // Con il piano "1+1" il riepilogo lo da' PianoNetto, con i costi veri.
     if (!result?.best_single) return null;
+    if (result.piano_netto && result.strategy !== "availability") return null;
     if (result.strategy === "availability") {
       const inStock = result.in_stock_count ?? result.n_findable;
       return `${inStock}/${result.n_findable} prodotti disponibili nel piano`;
@@ -687,6 +690,7 @@ export default function ListaPage() {
         </div>
       ) : null}
 
+      {result && <PianoNetto result={result} />}
       {result && <PurchasePlan result={result} />}
     </div>
   );
