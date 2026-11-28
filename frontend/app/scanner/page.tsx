@@ -9,6 +9,7 @@ import PriceCard from "@/components/ui/PriceCard";
 import AvvisoConfrontoMisto from "@/components/ui/AvvisoConfrontoMisto";
 
 import BarcodeCamera from "@/components/scanner/BarcodeCamera";
+import SchedaOpenFoodFacts from "@/components/ui/SchedaOpenFoodFacts";
 import { RECEIPT_ACCEPT, RECEIPT_FORMATS, receiptFileError } from "@/components/scanner/receipt-file";
 
 type Tab = "barcode" | "scontrino";
@@ -126,6 +127,7 @@ function BarcodeTab({ location, radiusKm }: { location: any; radiusKm: number })
               </div>
             </div>
           )}
+          {resultBarcode && <SchedaOpenFoodFacts barcode={resultBarcode} />}
           {result.prices?.length > 0 && (
             <>
               <p className="text-sm text-gray-600">

@@ -3,6 +3,7 @@ import { notFound } from "next/navigation";
 import Link from "next/link";
 import PriceWatch from "@/components/ui/PriceWatch";
 import PromoCheck from "@/components/ui/PromoCheck";
+import SchedaOpenFoodFacts from "@/components/ui/SchedaOpenFoodFacts";
 import AvvisoConfrontoMisto from "@/components/ui/AvvisoConfrontoMisto";
 import OrigineBadge from "@/components/ui/OrigineBadge";
 import { confrontoMisto, parseOrigine } from "@/lib/priceOrigin";
@@ -303,6 +304,7 @@ export default async function ProductPage({ params }: { params: { id: string } }
 
       {/* Isole client: avviso di prezzo + verifica offerta (fallback grazioso
           se le API non esistono ancora, il rendering server resta invariato). */}
+      <SchedaOpenFoodFacts barcode={p.barcode} />
       <PriceWatch productId={p.id} productName={p.name} />
       <PromoCheck productId={p.id} />
 
