@@ -1,23 +1,30 @@
+import asyncio
 import json
+import logging
 import re
+import time
 import unicodedata
-from typing import Optional
+from typing import Annotated, Optional
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.freshness import fresh_price_sql
-from app.db.session import get_db
+from app.db.session import engine, get_db
 from app.core.feature_gates import block_personal_features
 from app.core.geo_coverage import unavailable_online_chains
 from app.core.price_origin import (
+    _oggi_italia as oggi_italia,
     avviso as avviso_origini,
     descrizione_di,
     origine_di,
 )
 from app.core.servizi_catene import SOLO_CONSEGNA
 from app.services.piano_netto import MODALITA_ONLINE, calcola_piano
+from app.services.quick_cache import IndiceTesti, Lanes, QuickCache
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/lists", tags=["lists"])
 
@@ -263,9 +270,93 @@ async def remove_item(list_id: str, item_id: str, db: AsyncSession = Depends(get
 _FRESH_PARAMS: dict = {}
 _FRESH_SQL = fresh_price_sql(_FRESH_PARAMS, price_alias="pr", chain_alias="c")
 
+
+def _zona_sql(s: str, c: str) -> str:
+    """Condizione "questo negozio serve la zona dell'utente", sugli alias dati.
+
+    Negozio online (se la catena consegna in questa regione) oppure negozio
+    entro il raggio. Sta in una funzione perche' ogni query la usa due volte,
+    e le due copie devono restare identiche (vedi _NEGOZI_ZONA_SQL).
+    """
+    return f"""(
+            ({s}.external_id LIKE '%-online' AND NOT ({c}.slug = ANY(string_to_array(:no_online, ','))))
+            OR ST_DWithin(
+                 {s}.coordinates::geography,
+                 ST_Point(:lng, :lat)::geography,
+                 :radius_m
+               )
+          )"""
+
+
+_ZONA_SQL = _zona_sql("s", "c")
+
+# Gli id dei negozi della zona, in un array. Non dipende dalle righe attorno:
+# Postgres lo calcola una volta sola per query (InitPlan) leggendo `stores`,
+# che ha poche migliaia di righe.
+_NEGOZI_ZONA_SQL = f"""ARRAY(
+            SELECT zs.id
+            FROM stores zs
+            JOIN chains zc ON zs.chain_id = zc.id
+            WHERE zs.is_active = TRUE
+              AND {_zona_sql("zs", "zc")}
+        )"""
+
+# Nome e marca del prodotto in minuscolo, per il prefiltro dei candidati (vedi
+# il punto 1 qui sotto e _prefilter_like). Il minuscolo e' quello "solo ASCII"
+# (COLLATE "C"): abbassa soltanto A-Z, senza passare dalle regole della lingua
+# del database, ed e' quindi piu' leggero: conta, perche' questa espressione
+# e' l'unica calcolata su TUTTI i prodotti. Basta, perche' la parola cercata
+# e' fatta di sole lettere a-z. Gli unici due caratteri non ASCII che il
+# lower() vero trasforma in una lettera ASCII (la I con il punto, U+0130, e
+# il simbolo del kelvin, U+212A) vengono tradotti prima: cosi' il prefiltro
+# non scarta mai una riga che il resto della query accetterebbe.
+# Se cambia, va ricreato l'indice proposto in infra/proposta_indici_quick.sql
+# (se nel frattempo e' stato creato).
+_PREFILTER_SQL = (
+    "lower(translate(pp.name || ' ' || COALESCE(pp.brand, ''), chr(304) || chr(8490), 'ik')"
+    ' COLLATE "C")'
+)
+
 # Query SQL: per ogni negozio, il prodotto piu' economico che matcha il testo.
 # DISTINCT ON (s.id) + ORDER BY s.id, price ASC = 1 riga/negozio = il piu' barato.
-_QUICK_ITEM_SQL = text(f"""
+#
+# PERCHE' E' SCRITTA COSI'. Una lista di 10 voci impiegava da 24 a 40 secondi
+# (misurato il 2026-11-28, Pantigliate MI, raggio 10 km); ora circa 2. Il
+# tempo andava in due posti, e per ciascuno c'e' qui una condizione in piu'.
+# Tutte e due sono IMPLICATE dalle condizioni che c'erano gia': non tolgono e
+# non aggiungono nessuna riga, dicono solo a Postgres da dove partire.
+#
+# 1. Il prefiltro `LIKE :q_like` sui candidati (circa 2,4 s per voce, anche a
+#    database caldo: era la parte piu' grossa). Senza, per ognuno degli ~87
+#    mila prodotti si calcolavano tre espressioni regolari e un to_tsvector.
+#    Ma un prodotto accettato dalla ricerca contiene per forza, nel nome o
+#    nella marca, le parole cercate: si controlla prima quello, con un LIKE
+#    che costa una frazione, e il resto si calcola solo sulle righe rimaste.
+#
+# 2. `pr.store_id = ANY(negozi della zona)` sui prezzi (altri 15 s circa a
+#    database freddo). Senza, per ognuno degli 80 candidati venivano letti i
+#    prezzi correnti di TUTTI i negozi d'Italia (un centinaio di righe sparse
+#    sul disco, nella stima di Postgres) e solo dopo si scartavano quelli
+#    fuori zona. Con l'elenco dei negozi pronto, l'indice parziale su
+#    prices(product_id, store_id) WHERE is_current legge soltanto le coppie
+#    prodotto/negozio che servono. La condizione di zona in fondo alla query
+#    resta: e' lei la definizione, questa e' la stessa cosa detta in una forma
+#    che l'indice sa usare.
+#
+# 3. Anche con il LIKE, ogni voce leggeva TUTTI i prodotti (~87 mila righe,
+#    ~2.900 blocchi). Il database ha poca memoria e quella tabella ne esce
+#    spesso: misurato il 2026-11-28, una voce costava ~3.400 blocchi letti dal
+#    disco e ~3 s. Per questo la scrematura del punto 1 si fa, quando si
+#    puo', su una copia in memoria del catalogo (_indice_prodotti), e la query
+#    legge per chiave primaria solo gli id rimasti (_QUICK_ITEM_IDS_SQL, con
+#    il LIKE ancora in AND). Lista di 10 voci a freddo: da ~8 s a ~4,4 s.
+#
+# Gli ORDER BY finiscono con gli id: a parita' di pertinenza e di prezzo la
+# scelta era lasciata al caso, e la stessa lista poteva dare due prodotti
+# diversi in due chiamate di seguito (visto succedere). Ora e' stabile.
+def _quick_item_sql(prefiltro: str):
+    """La query di una voce, con il prefiltro dei candidati dato (vedi sotto)."""
+    return text(f"""
     WITH candidates AS MATERIALIZED (
         SELECT p.*,
                CASE
@@ -277,7 +368,14 @@ _QUICK_ITEM_SQL = text(f"""
                         @@ plainto_tsquery('simple', :q_tsquery) THEN 6
                    ELSE 1
                END AS match_rank
-        FROM products p
+        FROM (
+            -- Prefiltro (punto 1 del commento sopra). OFFSET 0 lo tiene
+            -- separato dal resto: prima si scarta, poi si calcola.
+            SELECT pp.*
+            FROM products pp
+            WHERE {prefiltro}
+            OFFSET 0
+        ) p
         WHERE (
               lower(p.name) ~ :q_word_re
               OR lower(COALESCE(p.brand, '')) ~ :q_word_re
@@ -286,7 +384,7 @@ _QUICK_ITEM_SQL = text(f"""
             )
           AND NOT (:has_irrelevant AND lower(p.name || ' ' || COALESCE(p.brand, '')) ~ :irrelevant_re)
           AND NOT (:has_required AND lower(p.name || ' ' || COALESCE(p.brand, '')) !~ :required_re)
-        ORDER BY match_rank DESC, similarity(p.name, :q) DESC, p.updated_at DESC NULLS LAST
+        ORDER BY match_rank DESC, similarity(p.name, :q) DESC, p.updated_at DESC NULLS LAST, p.id
         LIMIT 80
     )
     SELECT DISTINCT ON (s.id)
@@ -320,6 +418,7 @@ _QUICK_ITEM_SQL = text(f"""
         NULLIF(TRIM(pr.promo_label), '') AS promo_label
     FROM candidates p
     JOIN prices pr ON pr.product_id = p.id AND pr.is_current = TRUE
+                  AND pr.store_id = ANY({_NEGOZI_ZONA_SQL})
     JOIN stores s  ON pr.store_id = s.id   AND s.is_active = TRUE
     JOIN chains c  ON s.chain_id = c.id
     WHERE pr.price >= :min_valid_price
@@ -337,22 +436,28 @@ _QUICK_ITEM_SQL = text(f"""
             pr.promo_expires IS NULL
             OR pr.promo_expires >= (now() AT TIME ZONE 'Europe/Rome')::date
           )
-      AND (
-            (s.external_id LIKE '%-online' AND NOT (c.slug = ANY(string_to_array(:no_online, ','))))
-            OR ST_DWithin(
-                 s.coordinates::geography,
-                 ST_Point(:lng, :lat)::geography,
-                 :radius_m
-               )
-          )
+      AND {_ZONA_SQL}
     -- Con strategia "availability" (:prefer_stock) il prodotto in stock vince a
     -- parità di pertinenza; altrimenti conta solo prezzo. NULL trattato come
     -- disponibile (nessuna info negativa).
     ORDER BY s.id,
              p.match_rank DESC,
              (CASE WHEN :prefer_stock THEN COALESCE(pr.in_stock, TRUE) ELSE TRUE END) DESC,
-             pr.price ASC
+             pr.price ASC,
+             p.id, pr.id
 """)
+
+_PREFILTRO_LIKE = f"{_PREFILTER_SQL} LIKE :q_like"
+_QUICK_ITEM_SQL = _quick_item_sql(_PREFILTRO_LIKE)
+# Stessa query, con i candidati gia' scremati in memoria (vedi _indice_prodotti):
+# invece di leggere tutti i prodotti si leggono, per chiave primaria, solo
+# quelli che contengono la parola. Il LIKE resta come condizione: e' gratis
+# sulle poche righe lette, e cosi' una copia in memoria non aggiornata puo'
+# al massimo far mancare un prodotto, mai aggiungerne uno.
+_QUICK_ITEM_IDS_SQL = _quick_item_sql(
+    f"pp.id = ANY(CAST(CAST(:q_ids AS text[]) AS uuid[])) AND {_PREFILTRO_LIKE}"
+)
+
 
 # Variante per prodotto SCELTO: stesso prodotto (p.id) confrontato tra i negozi.
 _QUICK_ITEM_BY_ID_SQL = text(f"""
@@ -385,6 +490,8 @@ _QUICK_ITEM_BY_ID_SQL = text(f"""
         NULLIF(TRIM(pr.promo_label), '') AS promo_label
     FROM products p
     JOIN prices pr ON pr.product_id = p.id AND pr.is_current = TRUE
+                  -- Come in _QUICK_ITEM_SQL (punto 2): solo i negozi della zona.
+                  AND pr.store_id = ANY({_NEGOZI_ZONA_SQL})
     JOIN stores s  ON pr.store_id = s.id   AND s.is_active = TRUE
     JOIN chains c  ON s.chain_id = c.id
     WHERE pr.price >= :min_valid_price
@@ -396,43 +503,389 @@ _QUICK_ITEM_BY_ID_SQL = text(f"""
             pr.promo_expires IS NULL
             OR pr.promo_expires >= (now() AT TIME ZONE 'Europe/Rome')::date
           )
-      AND (
-            (s.external_id LIKE '%-online' AND NOT (c.slug = ANY(string_to_array(:no_online, ','))))
-            OR ST_DWithin(
-                 s.coordinates::geography,
-                 ST_Point(:lng, :lat)::geography,
-                 :radius_m
-               )
-          )
+      AND {_ZONA_SQL}
     ORDER BY s.id,
              (CASE WHEN :prefer_stock THEN COALESCE(pr.in_stock, TRUE) ELSE TRUE END) DESC,
-             pr.price ASC
+             pr.price ASC,
+             pr.id
 """)
 
 
+def _prefilter_like(q: str) -> str:
+    """Schema LIKE del prefiltro dei candidati (_QUICK_ITEM_SQL, punto 1).
+
+    I tre modi in cui un prodotto entra tra i candidati (frase nel nome,
+    frase nella marca, tutte le parole nel full-text di nome + marca) chiedono
+    tutti che ogni parola cercata compaia nel nome o nella marca. Basta quindi
+    pretenderne una: la piu' lunga, che scarta di piu'.
+
+    Si usano solo le parole fatte di sole lettere: per quelle il full-text
+    'simple' tiene la parola cosi' com'e', mentre di una sigla con cifre
+    ("7up", "500g") non si puo' dire lo stesso senza provarlo. "caffe" diventa
+    "caff" perche' _word_regex la cerca come "caff." (caffè, caffe').
+    Senza una parola adatta il prefiltro lascia passare tutto ("%"): la query
+    torna lenta come prima, ma il risultato e' lo stesso.
+    """
+    parole = [tok for tok in _search_tokens(q) if tok.isalpha()]
+    if not parole:
+        return "%"
+    ago = max(parole, key=len)
+    return f"%{'caff' if ago == 'caffe' else ago}%"
+
+
+# ── Letture veloci: cache per voce, corsie di lettura ───────────────────────
+# Con le due condizioni qui sopra una voce costa decimi di secondo invece di
+# secondi. Il resto del tempo si toglie cosi':
+# - le voci si leggono INSIEME e non una dopo l'altra. Una AsyncSession non
+#   regge due query alla volta, quindi le letture passano da poche "corsie",
+#   ognuna con la sua sessione (vedi quick_cache.Lanes);
+# - le corsie sono al massimo _MAX_LETTURE_INSIEME in tutto il processo (non
+#   per richiesta): il pooler di Supabase concede poche connessioni e servono
+#   anche al resto del backend;
+# - il risultato di ogni voce resta in memoria per _CACHE_TTL_S. I prezzi
+#   cambiano al massimo una volta al giorno, e l'app chiama quick-warm a ogni
+#   modifica della lista: quando l'utente preme "Calcola" le voci sono gia' li'.
+_CACHE_TTL_S = 15 * 60
+# Tetti di memoria (il servizio gira con 512 MB). Una riga in cache occupa
+# circa 1,7 KB: 20.000 righe sono al massimo ~35 MB, qualunque sia la zona.
+# Il tetto sulle voci da solo non basterebbe: in una zona con 300 negozi una
+# voce pesa cento volte una voce di una zona con 3.
+_CACHE_MAX_VOCI = 1500
+_CACHE_MAX_RIGHE = 20_000
+# Il testo della voce fa parte della chiave, e i tetti qui sopra contano le
+# righe, non le chiavi: una "voce" di un megabyte ripetuta 1.500 volte li
+# aggirerebbe. Una voce vera e' di poche parole: oltre questa lunghezza si
+# legge lo stesso, ma senza tenere nulla in memoria.
+_CACHE_MAX_TESTO = 200
+_MAX_LETTURE_INSIEME = 4
+# Una lettura bloccata terrebbe occupata una corsia per sempre: oltre questo
+# tempo si annulla (la query normale sta sotto il secondo).
+_TEMPO_MASSIMO_LETTURA_S = 60.0
+# quick-warm non accoda altro lavoro se il database e' gia' indietro di tanto.
+_MAX_IN_VOLO_PER_SCALDARE = 80
+
+_quick_cache = QuickCache(
+    ttl_s=_CACHE_TTL_S,
+    max_voci=_CACHE_MAX_VOCI,
+    max_peso=_CACHE_MAX_RIGHE,
+    peso=lambda valore: len(valore[1]),  # (colonne, righe): vedi _compatta
+)
+# Fabbrica delle sessioni delle corsie. E' un nome di modulo perche' i test lo
+# sostituiscono con un database finto. Le sessioni sono in AUTOCOMMIT: fanno
+# solo SELECT singole, e senza transazione esplicita si risparmiano BEGIN e
+# ROLLBACK, cioe' due viaggi verso il database per ogni sessione aperta.
+_quick_sessions = async_sessionmaker(
+    engine.execution_options(isolation_level="AUTOCOMMIT"), expire_on_commit=False
+)
+# `lambda` e non `_quick_sessions` diretto: il nome va riletto a ogni apertura,
+# altrimenti la sostituzione fatta dai test non avrebbe effetto.
+_quick_lanes = Lanes(_MAX_LETTURE_INSIEME, lambda: _quick_sessions())
+# Copia in memoria di (id, nome + marca in minuscolo) di tutti i prodotti: la
+# scrematura dei candidati di ogni voce si fa qui invece che sul database
+# (vedi _QUICK_ITEM_IDS_SQL). Si rilegge in background ogni _CACHE_TTL_S;
+# oltre un'ora senza riletture riuscite non si usa piu' e si torna al LIKE.
+# Occupa pochi MB (una sequenza di byte e una lista di id). I test la
+# spengono mettendo None.
+_indice_prodotti: Optional[IndiceTesti] = IndiceTesti(ttl_s=_CACHE_TTL_S, max_eta_s=3600.0)
+# Oltre questo numero di prodotti che contengono la parola si usa il LIKE:
+# leggerli tutti per chiave primaria costerebbe quanto leggere la tabella.
+_INDICE_MAX_ID = 8000
+_INDICE_SQL = text(f"SELECT pp.id::text AS id, {_PREFILTER_SQL} AS testo FROM products pp")
+# Scaldature in corso. asyncio tiene dei task solo un riferimento debole:
+# senza questo insieme potrebbero essere raccolti a meta' lavoro.
+_scaldature: set = set()
+
+
+async def _nessuna_sessione() -> None:
+    """Dependency di optimize-quick: via HTTP non c'e' una sessione di richiesta.
+
+    Le voci si leggono sulle corsie (vedi _leggi_dal_database). Il parametro
+    `db` resta per chi chiama la funzione da Python con una sessione esplicita
+    (i test con il database finto, services/assistant_tools.py); dichiararlo
+    come dependency serve solo a non farlo leggere a FastAPI dalla richiesta.
+    """
+    return None
+
+
+def _compatta(righe) -> tuple:
+    """Righe del database -> (colonne, tuple di valori), per la cache.
+
+    Le tuple occupano meno dei dict e non si possono modificare: quello che
+    sta in cache e' condiviso tra le richieste e deve restare com'e'.
+    """
+    if not righe:
+        return (), ()
+    colonne = tuple(righe[0].keys())
+    return colonne, tuple(tuple(r[c] for c in colonne) for r in righe)
+
+
+def _espandi(valore: tuple) -> list[dict]:
+    """Inverso di _compatta: dict nuovi a ogni richiesta."""
+    colonne, righe = valore
+    return [dict(zip(colonne, r)) for r in righe]
+
+
+async def _leggi_dal_database(sql, params: dict) -> tuple:
+    """Una lettura: aspetta il turno su una corsia e legge dalla sua sessione."""
+    in_coda = time.perf_counter()
+
+    async def lavoro(sessione) -> tuple:
+        partenza = time.perf_counter()
+        async with asyncio.timeout(_TEMPO_MASSIMO_LETTURA_S):
+            esito = await sessione.execute(sql, params)
+        valore = _compatta(esito.mappings().all())
+        logger.debug(
+            "quick: %s -> %d righe in %.0f ms (in coda %.0f ms)",
+            params.get("pid") or params.get("q"), len(valore[1]),
+            (time.perf_counter() - partenza) * 1000, (partenza - in_coda) * 1000,
+        )
+        return valore
+
+    return await _quick_lanes.run(lavoro)
+
+
+async def _leggi_con_cache(chiave: tuple, prepara) -> tuple[list, bool]:
+    """(righe, dalla_cache) passando da cache e single flight.
+
+    `chiave` e' (tipo, testo della voce oppure product_id, zona...).
+    `prepara()` restituisce (query, bind param) e viene chiamata solo se si
+    va davvero al database (per il testo cerca nella copia del catalogo:
+    inutile farlo quando la voce e' gia' in cache).
+    """
+    if len(chiave[1]) > _CACHE_MAX_TESTO:
+        return _espandi(await _leggi_dal_database(*prepara())), False
+    valore, dalla_cache = await _quick_cache.get_or_load(
+        chiave, lambda: _leggi_dal_database(*prepara())
+    )
+    return _espandi(valore), dalla_cache
+
+
+async def _carica_indice() -> list:
+    """Legge (id, testo del prefiltro) di tutti i prodotti.
+
+    Su una sessione sua e non su una corsia: dura qualche secondo (misurato
+    ~6 s a database freddo, quasi tutto trasferimento) e non deve togliere
+    una corsia alle voci. E' una sola alla volta (vedi IndiceTesti.rileggi):
+    al massimo una connessione in piu' delle corsie.
+    """
+    async with _quick_sessions() as sessione:
+        async with asyncio.timeout(_TEMPO_MASSIMO_LETTURA_S):
+            esito = await sessione.execute(_INDICE_SQL, {})
+        return [(r[0], r[1]) for r in esito.all()]
+
+
+def _prepara_indice() -> bool:
+    """True se le voci di questa richiesta possono usare _indice_prodotti.
+
+    Non aspetta mai: se la copia va letta o riletta, la lettura parte in
+    background. Finche' non c'e' (i primi secondi dopo un riavvio) le voci
+    usano il LIKE, come prima; quick-warm, che l'app chiama a ogni modifica
+    della lista, di solito la fa arrivare prima di "Calcola".
+    """
+    indice = _indice_prodotti
+    if indice is None:
+        return False
+    if indice.da_rileggere():
+        indice.rileggi(_carica_indice)
+    return indice.pronto
+
+
+def _lettore_diretto(db):
+    """Lettura su una sessione data da chi chiama: niente cache.
+
+    Una sessione esplicita e' una sorgente di dati esplicita (nei test un
+    database finto): i suoi risultati non vanno mescolati con quelli veri.
+    """
+    async def leggi(_chiave: tuple, prepara) -> tuple[list, bool]:
+        return (await db.execute(*prepara())).mappings().all(), False
+    return leggi
+
+
+def _voci_valide(body: QuickOptimizeRequest) -> list[QuickItem]:
+    return [it for it in body.items if it.query and len(it.query.strip()) >= 2][:40]
+
+
+def _strategia(body: QuickOptimizeRequest) -> str:
+    return body.strategy if body.strategy in ("cheapest", "fewest_stores", "availability") else "cheapest"
+
+
+def _contesto_zona(lat: float, lng: float, radius_m: float, prefer_stock: bool) -> tuple[dict, tuple]:
+    """Cio' che vale per tutte le voci di una richiesta.
+
+    Restituisce i bind param comuni e il pezzo di chiave di cache che ne
+    deriva. Nella chiave entra tutto quello che cambia le righe: posizione e
+    raggio cosi' come arrivano (decidono i negozi e le distanze), le catene
+    online escluse, l'ordinamento per disponibilita' e il giorno italiano
+    (il filtro sulle promo scadute cambia a mezzanotte: una voce letta ieri
+    non va servita oggi).
+    """
+    # Catene con spesa online che non servono questa zona (es. Esselunga in
+    # Sardegna): vanno escluse, altrimenti comparirebbero a centinaia di km.
+    no_online = unavailable_online_chains(lat, lng)
+    parametri = {
+        "lat": lat, "lng": lng, "radius_m": radius_m, "min_valid_price": MIN_VALID_PRICE,
+        "no_online": no_online,
+        "prefer_stock": prefer_stock,
+        **_FRESH_PARAMS,
+    }
+    return parametri, (lat, lng, radius_m, no_online, prefer_stock, oggi_italia())
+
+
+def _parametri_testo(ql: str) -> dict:
+    """Bind param del match testuale per una voce gia' ripulita e in minuscolo.
+
+    Dipendono solo da `ql`, che e' anche la chiave di cache della voce: "Latte"
+    e "latte" danno la stessa query (similarity() di pg_trgm non distingue
+    maiuscole e minuscole, tutto il resto lavora gia' sul minuscolo).
+    """
+    return {
+        "q": ql,
+        "q_tsquery": " ".join(_search_tokens(ql)) or ql,
+        "q_word_re": _word_regex(ql),
+        "q_like": _prefilter_like(ql),
+        "irrelevant_re": _irrelevant_regex(ql),
+        "has_irrelevant": _has_irrelevant_terms(ql),
+        "required_re": _required_regex(ql),
+        "has_required": _has_required_terms(ql),
+        "q_lower": ql, "q_start": f"{ql} %",
+    }
+
+
+def _query_testo(ql: str, usa_indice: bool) -> tuple:
+    """(query, bind param) del match testuale di una voce.
+
+    Con `usa_indice` i candidati si scremano in memoria e la query legge solo
+    quegli id; altrimenti (o se la ricerca in memoria non si puo' usare) e'
+    la query con il LIKE su tutti i prodotti. Il risultato e' lo stesso: la
+    chiave di cache non cambia.
+    """
+    parametri = _parametri_testo(ql)
+    if usa_indice and _indice_prodotti is not None:
+        ago = parametri["q_like"].strip("%")
+        ids = _indice_prodotti.cerca(ago, _INDICE_MAX_ID) if ago else None
+        if ids is not None:
+            return _QUICK_ITEM_IDS_SQL, {**parametri, "q_ids": ids}
+    return _QUICK_ITEM_SQL, parametri
+
+
+async def _leggi_voce(
+    it: QuickItem, parametri: dict, chiave_zona: tuple, leggi, usa_indice: bool = False,
+) -> tuple[list, str, bool]:
+    """Righe di una voce: (righe, match_type, dalla_cache).
+
+    match_type: "exact" = confronto sul product_id scelto dal client;
+    "text" = match testuale (campo additivo, il frontend lo legge opzionale).
+    """
+    dalla_cache = True
+    # Prodotto scelto dall'utente -> confronto esatto per id (se l'id e' un
+    # UUID valido). Se non trova prezzi nel raggio, ricade sul match testuale.
+    pid = None
+    if it.product_id:
+        try:
+            pid = str(UUID(it.product_id))
+        except (ValueError, AttributeError, TypeError):
+            pid = None
+    if pid:
+        righe, dalla_cache = await leggi(
+            ("id", pid) + chiave_zona, lambda: (_QUICK_ITEM_BY_ID_SQL, {"pid": pid, **parametri})
+        )
+        if righe:
+            return righe, "exact", dalla_cache
+
+    ql = it.query.strip().lower()
+
+    def prepara() -> tuple:
+        sql, parametri_testo = _query_testo(ql, usa_indice)
+        return sql, {**parametri_testo, **parametri}
+
+    righe, testo_dalla_cache = await leggi(("testo", ql) + chiave_zona, prepara)
+    return righe, "text", dalla_cache and testo_dalla_cache
+
+
+async def _leggi_voci(
+    items: list[QuickItem], lat: float, lng: float, radius_m: float, prefer_stock: bool,
+    db: Optional[AsyncSession] = None,
+) -> list[tuple[list, str, bool]]:
+    """Le righe di tutte le voci, nell'ordine della lista.
+
+    Senza `db`: tutte insieme, ognuna dalla cache o dal database (sulle
+    corsie). Con `db`: una dopo l'altra su quella sessione, senza cache.
+    """
+    parametri, chiave_zona = _contesto_zona(lat, lng, radius_m, prefer_stock)
+    if db is not None:
+        leggi = _lettore_diretto(db)
+        return [await _leggi_voce(it, parametri, chiave_zona, leggi) for it in items]
+    usa_indice = _prepara_indice()
+    return list(await asyncio.gather(
+        *(_leggi_voce(it, parametri, chiave_zona, _leggi_con_cache, usa_indice) for it in items)
+    ))
+
+
+def _articolo(indice: int, riga: dict) -> dict:
+    """Una voce del piano netto con i dati che servono per metterla nel carrello."""
+    return {
+        "indice": indice,
+        "query": riga["query"],
+        "quantity": riga["quantity"],
+        "product_name": riga["product_name"],
+        "product_url": riga["product_url"],
+        "price": riga["price"],
+        "subtotal": riga["subtotal"],
+        "in_stock": riga["in_stock"],
+        "matched_product_id": riga["matched_product_id"],
+        "image_url": riga["image_url"],
+    }
+
+
+def _aggiungi_articoli(piano_netto: dict, stores: dict[str, dict]) -> None:
+    """Aggiunge `articoli` a ogni negozio dei piani `singolo` e `diviso`.
+
+    Il piano netto dice solo QUALI voci prendere in ogni negozio (`voci`,
+    indici della richiesta). I prodotti stanno in single_ranking, che pero'
+    tiene un negozio per catena e puo' non contenere quello del piano: chi
+    deve riempire il carrello (l'app) non avrebbe da dove prenderli.
+    `articoli` ha un elemento per ogni indice di `voci`, nello stesso ordine,
+    con la riga scelta per QUEL negozio.
+    """
+    for piano in piano_netto.values():
+        for opzione in ("singolo", "diviso"):
+            scelta = piano.get(opzione)
+            if not scelta:
+                continue
+            for negozio in scelta["negozi"]:
+                righe = stores[negozio["store_id"]]["_righe"]
+                negozio["articoli"] = [_articolo(i, righe[i]) for i in negozio["voci"]]
+
+
 @router.post("/optimize-quick")
-async def optimize_quick(body: QuickOptimizeRequest, db: AsyncSession = Depends(get_db)):
+async def optimize_quick(
+    body: QuickOptimizeRequest,
+    db: Annotated[Optional[AsyncSession], Depends(_nessuna_sessione)] = None,
+):
     """
     Ottimizzatore STATELESS della lista (nessun login, nessuna lista salvata).
     Input: lista di voci in testo libero + posizione. Per ogni voce trova il
     prodotto piu' economico che la soddisfa in ciascun negozio vicino (o online),
     poi calcola:
-      ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ best_single  ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â il negozio singolo che copre piu' voci al minor costo;
-      ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ single_ranking ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â i primi negozi per costo totale (trasparenza);
-      ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ multi_store  ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â split goloso: ogni voce dal negozio piu' economico;
-      ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ savings      ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â risparmio del multi vs il miglior singolo.
+      - best_single: il negozio singolo che copre piu' voci al minor costo;
+      - single_ranking: i primi negozi per costo totale (trasparenza);
+      - multi_store: split goloso, ogni voce dal negozio piu' economico;
+      - savings: risparmio del multi rispetto al miglior singolo.
     Ogni voce porta il deep-link al prodotto (product_url) per l'acquisto 1-tap.
+
+    In coda alla risposta: `timing_ms` (tempo del calcolo sul server) e
+    `cache` = {hits, misses}: quante voci erano gia' in memoria e quante hanno
+    atteso il database (vedi quick-warm).
     """
-    items = [it for it in body.items if it.query and len(it.query.strip()) >= 2][:40]
+    inizio = time.perf_counter()
+    items = _voci_valide(body)
     if not items:
         raise HTTPException(status_code=400, detail="Fornire almeno una voce valida")
 
-    strategy = body.strategy if body.strategy in ("cheapest", "fewest_stores", "availability") else "cheapest"
+    strategy = _strategia(body)
     prefer_stock = strategy == "availability"
-    radius_m = body.radius_km * 1000
-    # Catene con spesa online che non servono questa zona (es. Esselunga in
-    # Sardegna): vanno escluse, altrimenti comparirebbero a centinaia di km.
-    no_online = unavailable_online_chains(body.lat, body.lng)
+    letture = await _leggi_voci(items, body.lat, body.lng, body.radius_km * 1000, prefer_stock, db)
+
     # stores[sid] = meta + righe per voce; per_item[i] = miglior prezzo globale
     stores: dict[str, dict] = {}
     per_item_best: list[Optional[dict]] = []
@@ -441,48 +894,7 @@ async def optimize_quick(body: QuickOptimizeRequest, db: AsyncSession = Depends(
     for idx, it in enumerate(items):
         q = it.query.strip()
         qty = float(it.quantity or 1)
-
-        # Prodotto scelto dall'utente ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ confronto esatto per id (se l'id ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¨ un UUID
-        # valido). Se non trova prezzi nel raggio, ricade sul match testuale.
-        pid_valid = None
-        if it.product_id:
-            try:
-                pid_valid = str(UUID(it.product_id))
-            except (ValueError, AttributeError, TypeError):
-                pid_valid = None
-
-        # match_type: "exact" = confronto sul product_id scelto dal client;
-        # "text" = match testuale (campo additivo, il frontend lo legge opzionale).
-        match_type = "text"
-        rows = []
-        if pid_valid:
-            rows = (await db.execute(_QUICK_ITEM_BY_ID_SQL, {
-                "pid": pid_valid,
-                "lat": body.lat, "lng": body.lng, "radius_m": radius_m, "min_valid_price": MIN_VALID_PRICE,
-                "no_online": no_online,
-                "prefer_stock": prefer_stock,
-                **_FRESH_PARAMS,
-            })).mappings().all()
-            if rows:
-                match_type = "exact"
-
-        if not rows:
-            ql = q.lower()
-            rows = (await db.execute(_QUICK_ITEM_SQL, {
-                "q": q,
-                "q_tsquery": " ".join(_search_tokens(q)) or ql,
-                "q_word_re": _word_regex(q),
-                "irrelevant_re": _irrelevant_regex(q),
-                "has_irrelevant": _has_irrelevant_terms(q),
-                "required_re": _required_regex(q),
-                "has_required": _has_required_terms(q),
-                "q_lower": ql, "q_start": f"{ql} %",
-                "q_mid": f"% {ql} %", "q_end": f"% {ql}",
-                "lat": body.lat, "lng": body.lng, "radius_m": radius_m, "min_valid_price": MIN_VALID_PRICE,
-                "no_online": no_online,
-                "prefer_stock": prefer_stock,
-                **_FRESH_PARAMS,
-            })).mappings().all()
+        rows, match_type, _dalla_cache = letture[idx]
 
         if not rows:
             not_found.append(q)
@@ -540,6 +952,9 @@ async def optimize_quick(body: QuickOptimizeRequest, db: AsyncSession = Depends(
                 # Subtotale per indice di voce: serve al piano "1+1" e non
                 # va nella risposta (le chiavi int diventerebbero stringhe).
                 "_prezzi": {},
+                # Riga scelta per indice di voce: serve a dare gli `articoli`
+                # ai negozi del piano netto (vedi _aggiungi_articoli).
+                "_righe": {},
                 "_solo_consegna": r["external_id"] in SOLO_CONSEGNA,
                 # Chiave di servizio: il TOTALE del negozio e' la somma di
                 # prezzi di origine diversa, e va dichiarato a livello di
@@ -548,11 +963,7 @@ async def optimize_quick(body: QuickOptimizeRequest, db: AsyncSession = Depends(
             })
             orig, orig_label = _origine_riga(r)
             sub = round(float(r["price"]) * qty, 2)
-            st["total"] = round(st["total"] + sub, 2)
-            st["covered"] += 1
-            st["_prezzi"][idx] = sub
-            st["_origini"].add(orig)
-            st["items"].append({
+            voce_negozio = {
                 "query": q, "quantity": qty,
                 "origine": orig,
                 "origine_label": orig_label,
@@ -565,7 +976,13 @@ async def optimize_quick(body: QuickOptimizeRequest, db: AsyncSession = Depends(
                 "match_type": match_type,
                 "matched_product_id": r["product_id"],
                 "matched_product_name": r["product_name"],
-            })
+            }
+            st["total"] = round(st["total"] + sub, 2)
+            st["covered"] += 1
+            st["_prezzi"][idx] = sub
+            st["_righe"][idx] = voce_negozio
+            st["_origini"].add(orig)
+            st["items"].append(voce_negozio)
 
     # Piano "1+1" con costi veri, per ritiro e per consegna: e' solo calcolo
     # sui prezzi gia' letti, cosi' la pagina cambia modalita' senza richiamare
@@ -592,11 +1009,13 @@ async def optimize_quick(body: QuickOptimizeRequest, db: AsyncSession = Depends(
         )
         for modalita in MODALITA_ONLINE
     }
+    _aggiungi_articoli(piano_netto, stores)
 
-    # `_origini` e `_prezzi` sono campi di servizio (un set e un dict con
-    # chiavi intere): si chiudono qui, prima della risposta JSON.
+    # `_origini`, `_prezzi` e `_righe` sono campi di servizio (un set e due
+    # dict con chiavi intere): si chiudono qui, prima della risposta JSON.
     for s in stores.values():
         s.pop("_prezzi")
+        s.pop("_righe")
         s.pop("_solo_consegna")
         s["avviso"] = avviso_origini(list(s.pop("_origini")))
 
@@ -662,6 +1081,13 @@ async def optimize_quick(body: QuickOptimizeRequest, db: AsyncSession = Depends(
         origini_confronto += [i["origine"] for i in best_single["items"]]
     origini_confronto += [b["origine"] for b in per_item_best if b]
 
+    hits = sum(1 for _rows, _match, dalla_cache in letture if dalla_cache)
+    timing_ms = int(round((time.perf_counter() - inizio) * 1000))
+    logger.debug(
+        "optimize-quick: %d voci, %d da cache, %d dal database, %d ms",
+        n_items, hits, n_items - hits, timing_ms,
+    )
+
     return {
         "n_items": n_items,
         "n_findable": n_findable,
@@ -686,9 +1112,57 @@ async def optimize_quick(body: QuickOptimizeRequest, db: AsyncSession = Depends(
         "not_found": not_found,
         # Confronto onesto: minimi d'ordine e costi di ritiro/consegna
         # inclusi, un negozio in piu' solo se il risparmio netto lo giustifica.
-        # Chiavi: "ritiro" e "consegna" (modalita' dei negozi online).
+        # Chiavi: "ritiro" e "consegna" (modalita' dei negozi online). Ogni
+        # negozio dei piani porta `articoli`: i prodotti da mettere nel carrello.
         "piano_netto": piano_netto,
+        # Tempo del calcolo sul server e voci servite dalla memoria (hits)
+        # o lette dal database (misses).
+        "timing_ms": timing_ms,
+        "cache": {"hits": hits, "misses": n_items - hits},
     }
+
+
+async def _scalda(items: list[QuickItem], lat: float, lng: float, radius_m: float, prefer_stock: bool) -> None:
+    """Porta in cache le voci. Non solleva mai: nessuno ne aspetta l'esito."""
+    try:
+        parametri, chiave_zona = _contesto_zona(lat, lng, radius_m, prefer_stock)
+        usa_indice = _prepara_indice()
+        esiti = await asyncio.gather(
+            *(_leggi_voce(it, parametri, chiave_zona, _leggi_con_cache, usa_indice) for it in items),
+            return_exceptions=True,
+        )
+        errori = [e for e in esiti if isinstance(e, BaseException)]
+        if errori:
+            logger.warning(
+                "quick-warm: %d voci su %d non lette (%s)",
+                len(errori), len(items), type(errori[0]).__name__,
+            )
+    except Exception as exc:
+        logger.warning("quick-warm: scaldatura fallita (%s)", type(exc).__name__)
+
+
+@router.post("/quick-warm", status_code=202)
+async def quick_warm(body: QuickOptimizeRequest):
+    """
+    Scalda la cache di optimize-quick: stesso corpo, risposta immediata.
+
+    L'app lo chiama a ogni modifica della lista, cosi' quando l'utente preme
+    "Calcola" i prezzi delle voci sono gia' in memoria. Risponde subito
+    202 {"accepted": <numero di voci>} e legge in background solo le voci che
+    non sono gia' in cache o in lettura. Nessuna identita', nessun salvataggio,
+    nessun effetto visibile: chiamarlo due volte e' come chiamarlo una.
+    """
+    items = _voci_valide(body)
+    # Database gia' indietro: non si accoda altro. Per l'app non cambia nulla,
+    # "Calcola" leggera' quello che manca.
+    if not items or _quick_cache.in_volo >= _MAX_IN_VOLO_PER_SCALDARE:
+        return {"accepted": 0}
+    task = asyncio.create_task(_scalda(
+        items, body.lat, body.lng, body.radius_km * 1000, _strategia(body) == "availability",
+    ))
+    _scaldature.add(task)
+    task.add_done_callback(_scaldature.discard)
+    return {"accepted": len(items)}
 
 
 @router.post("/{list_id}/optimize", dependencies=[Depends(block_personal_features)])

@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 from app.api.v1.endpoints import (
-    auth, stores, products, lists, scan, receipts, go,
+    auth, stores, products, lists, scan, receipts, receipts_text, go,
     watches, recurring, agent_ai, promo, offers, purchases, assistant, rebuild,
 )
 
@@ -12,6 +12,7 @@ api_router.include_router(products.router)
 api_router.include_router(lists.router)
 api_router.include_router(scan.router)
 api_router.include_router(receipts.router)
+api_router.include_router(receipts_text.router)
 api_router.include_router(go.router)
 api_router.include_router(watches.router)
 api_router.include_router(recurring.router)
