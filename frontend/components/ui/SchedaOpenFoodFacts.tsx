@@ -115,31 +115,36 @@ export default function SchedaOpenFoodFacts({
 }) {
   const codice = (barcode || "").replace(/\D/g, "");
   const valido = /^\d{8,14}$/.test(codice);
+  // Nell'archivio OFF gli allergeni sono quasi sempre vuoti: in quel caso la
+  // scheda del servizio si mostra subito ma si completa dal browser.
+  const completa = !!iniziale && iniziale.allergens.length > 0;
   const [stato, setStato] = useState<"attesa" | "ok" | "assente" | "errore">(iniziale ? "ok" : "attesa");
   const [scheda, setScheda] = useState<Scheda | null>(iniziale ? daServizio(iniziale) : null);
 
   useEffect(() => {
-    if (!valido || iniziale) return;
+    if (!valido || completa) return;
     const memoria = leggiMemoria(codice);
     if (memoria) {
+      if (!memoria.scheda && iniziale) return;
       setScheda(memoria.scheda);
       setStato(memoria.scheda ? "ok" : "assente");
       return;
     }
     const controllo = new AbortController();
-    setStato("attesa");
+    if (!iniziale) setStato("attesa");
     fetch(`https://world.openfoodfacts.org/api/v2/product/${codice}.json?fields=${CAMPI}&lc=it`,
       { signal: controllo.signal })
       .then((r) => (r.ok || r.status === 404 ? r.json() : Promise.reject(r.status)))
       .then((j: { status?: number; product?: Record<string, unknown> }) => {
         const s = j.status === 1 && j.product ? mappa(j.product) : null;
         scriviMemoria(codice, s);
+        if (!s && iniziale) return; // si tiene la scheda del servizio
         setScheda(s);
         setStato(s ? "ok" : "assente");
       })
-      .catch(() => { if (!controllo.signal.aborted) setStato("errore"); });
+      .catch(() => { if (!controllo.signal.aborted && !iniziale) setStato("errore"); });
     return () => controllo.abort();
-  }, [codice, valido, iniziale]);
+  }, [codice, valido, completa, iniziale]);
 
   if (!valido || stato === "attesa" || stato === "errore") return null;
 
