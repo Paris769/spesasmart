@@ -35,7 +35,7 @@ from pathlib import Path
 import asyncpg
 
 FONTE = "https://static.openfoodfacts.org/data/en.openfoodfacts.org.products.csv.gz"
-USER_AGENT = "SpesaSmart/0.1 (importazione catalogo; https://spesasmart-seven.vercel.app)"
+USER_AGENT = "SpesaSmart/0.1 (importazione catalogo; superspesasmart@gmail.com)"
 VOTI = {"a", "b", "c", "d", "e"}
 VOTI_ECO = VOTI | {"a-plus", "f"}
 BLOCCO = 2000
