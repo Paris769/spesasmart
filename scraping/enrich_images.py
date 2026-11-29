@@ -43,7 +43,7 @@ DB_URL = (
 )
 
 OFF_API = "https://world.openfoodfacts.org/api/v2/product/{barcode}.json"
-USER_AGENT = "SpesaSmart/1.0 (https://spesasmart.it; +info@optimait.it)"
+USER_AGENT = "SpesaSmart/1.0 (https://spesasmart.it; +superspesasmart@gmail.com)"
 
 # OFF impone 15 richieste/min/IP sull'endpoint prodotto: oltre → ban dell'IP
 # (era la causa dei 429 in CI). 4.3s ≈ 14/min, sotto il limite.
