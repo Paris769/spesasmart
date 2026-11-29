@@ -22,34 +22,45 @@ def main() -> None:
     # Catene "dormienti": hanno uno shop online ma 0 prezzi nel DB → candidate
     # all'integrazione (nuovo scraper). Richiede decisione/eventuali account = umano.
     dormienti = [
-        c["slug"] for c in m["chains"]
-        if c.get("has_online_shop") and not (c.get("prezzi") or 0)
+        c["slug"] for c in (m.get("chains") or [])
+        if c.get("has_online_shop") and c.get("prezzi") == 0
     ]
     # Catene attive ma "vecchie" (dati > 48h): segnale per Ops/Guardian.
     stantie = [
         f"{c['slug']} ({c['eta_ore']}h)"
-        for c in m["chains"]
+        for c in (m.get("chains") or [])
         if (c.get("prezzi") or 0) > 0 and (c.get("eta_ore") or 0) > 48
     ]
-    zero = m.get("zero_result_searches", [])[:15]
+    zero = (m.get("zero_result_searches") or [])[:15]
+
+    products_total = m.get("products_total")
+    prices_current = m.get("prices_current")
+    products_label = f"{products_total:,}" if products_total is not None else "n/d"
+    prices_label = f"{prices_current:,}" if prices_current is not None else "n/d"
+    image_label = m.get("image_pct") if m.get("image_pct") is not None else "n/d"
+    coverage_label = (m.get("coverage_multi_pct")
+                      if m.get("coverage_multi_pct") is not None else "n/d")
 
     lines = [
         "_Issue generata e aggiornata automaticamente dall'agente Growth._",
         "",
         "## 📊 Stato",
-        f"- Prodotti: **{m['products_total']:,}** · foto **{m['image_pct']}%** · "
-        f"copertura 2+ negozi **{m['coverage_multi_pct']}%**",
-        f"- Prezzi correnti: **{m['prices_current']:,}**",
+        f"- Prodotti: **{products_label}** · foto **{image_label}%** · "
+        f"copertura 2+ negozi **{coverage_label}%**",
+        f"- Prezzi correnti (stima): **{prices_label}**",
         "",
         "## 🧭 Catene da integrare (shop online, 0 prezzi)",
     ]
+    if m.get("price_metrics"):
+        lines.insert(5, "_Copertura, conteggi catene e freschezza: campione recente "
+                        "limitato; n/d indica dati non disponibili._")
     if dormienti:
         lines += [f"- **{c}** — valutare nuovo scraper / accesso" for c in dormienti]
         lines.append("")
         lines.append("> ⚠️ `needs-human`: nuove catene possono richiedere account/credenziali "
                      "o accordi. Decisione umana richiesta prima di procedere.")
     else:
-        lines.append("- Nessuna: tutte le catene con shop online hanno già prezzi. ✅")
+        lines.append("- Nessuna catena confermata senza prezzi; dati mancanti esclusi.")
 
     if stantie:
         lines += ["", "## ⏳ Catene con dati vecchi (>48h)", *[f"- {s}" for s in stantie]]
@@ -61,7 +72,10 @@ def main() -> None:
         lines.append("→ Prodotti/categorie più richiesti che NON copriamo: priorità per "
                      "catalogo e nuove catene.")
     else:
-        lines.append("- Nessuna ricerca a zero risultati registrata (telemetria giovane).")
+        lines.append(
+            "- Dato non disponibile." if m.get("zero_result_searches") is None
+            else "- Nessuna ricerca a zero risultati registrata (telemetria giovane)."
+        )
 
     upsert_issue(ISSUE_TITLE, "\n".join(lines), labels=["agent", "growth"])
 

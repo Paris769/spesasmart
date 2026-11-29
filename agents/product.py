@@ -22,7 +22,7 @@ def main() -> None:
 
     # 1) Sinonimi/refusi dalle ricerche a zero risultati: candidati a entry in
     #    search_synonyms o a fix di catalogo.
-    for z in m.get("zero_result_searches", [])[:10]:
+    for z in (m.get("zero_result_searches") or [])[:10]:
         backlog.append({
             "tipo": "ricerca/catalogo",
             "voce": f"Zero risultati per «{z['q']}» (×{z['n']}): aggiungere sinonimo "
@@ -31,7 +31,7 @@ def main() -> None:
         })
 
     # 2) Foto: se la copertura immagini è bassa, è una leva UX forte.
-    if m.get("image_pct", 100) < 80:
+    if m.get("image_pct") is not None and m["image_pct"] < 80:
         backlog.append({
             "tipo": "qualità dati",
             "voce": f"Copertura foto al {m['image_pct']}%: completare l'arricchimento "
@@ -40,10 +40,10 @@ def main() -> None:
         })
 
     # 3) Copertura prezzi multi-negozio: il valore core dell'app.
-    if m.get("coverage_multi_pct", 100) < 50:
+    if m.get("coverage_multi_pct") is not None and m["coverage_multi_pct"] < 50:
         backlog.append({
             "tipo": "copertura",
-            "voce": f"Solo {m['coverage_multi_pct']}% dei prodotti ha 2+ negozi: "
+            "voce": f"Solo {m['coverage_multi_pct']}% dei prodotti osservati ha 2+ negozi: "
                     f"più catene/negozi aumentano il valore del confronto",
             "segnale": round(100 - m["coverage_multi_pct"]),
         })
@@ -62,7 +62,11 @@ def main() -> None:
         for i, b in enumerate(backlog, 1):
             lines.append(f"{i}. **[{b['tipo']}]** {b['voce']}  _(segnale {b['segnale']})_")
     else:
-        lines.append("Nessun segnale forte: il prodotto è in buona salute. ✅")
+        lines.append("Nessun segnale forte nelle metriche disponibili.")
+
+    if m.get("price_metrics"):
+        lines.append("Copertura calcolata su un campione recente limitato; "
+                     "metriche non disponibili escluse dal backlog.")
 
     upsert_issue(ISSUE_TITLE, "\n".join(lines), labels=["agent", "product", "backlog/auto"])
 

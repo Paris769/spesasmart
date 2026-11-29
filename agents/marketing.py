@@ -11,6 +11,7 @@ import asyncio
 import datetime
 
 from agents.common.db import connect
+from agents.common.metrics import optional_metric, RECENT_PRICES_CTE
 from agents.common.state import read_state, write_state
 from agents.common.gate import upsert_issue
 from pathlib import Path
@@ -24,14 +25,15 @@ async def main() -> None:
     try:
         # "Ganci" di risparmio: prodotti con la maggior forbice di prezzo tra
         # negozi (il messaggio più efficace: "potevi risparmiare €X").
-        hooks = await conn.fetch(
-            """
-            WITH spread AS (
+        hooks = await optional_metric(
+            "marketing_hooks", conn.fetch,
+            RECENT_PRICES_CTE + """
+            , spread AS (
                 SELECT p.name,
                        min(pr.price) AS lo, max(pr.price) AS hi,
                        count(DISTINCT pr.store_id) AS sc
                 FROM products p
-                JOIN prices pr ON pr.product_id = p.id AND pr.is_current = TRUE
+                JOIN recent_prices pr ON pr.product_id = p.id AND pr.is_current = TRUE
                 GROUP BY p.id, p.name
                 HAVING count(DISTINCT pr.store_id) >= 2 AND min(pr.price) > 0
             )
@@ -43,11 +45,15 @@ async def main() -> None:
         await conn.close()
 
     m = read_state("metrics.json") or {}
-    top = [t["q"] for t in m.get("top_searches", [])[:8]]
+    top = [t["q"] for t in (m.get("top_searches") or [])[:8]]
 
     # --- Bozza social ---
     social_lines = ["# Bozze post social (DA RIVEDERE PRIMA DI PUBBLICARE)", ""]
-    for h in hooks[:5]:
+    social_lines.append("Confronti dal campione recente limitato dei prezzi; "
+                        "non rappresentano tutti i negozi.")
+    if hooks is None:
+        social_lines.append("Ganci di risparmio non disponibili: query scaduta.")
+    for h in (hooks or [])[:5]:
         save = float(h["save"])
         if save < 0.2:
             continue
@@ -79,7 +85,8 @@ async def main() -> None:
     (DRAFTS_DIR / "marketing.md").write_text(content, encoding="utf-8")
     write_state("marketing.json", {
         "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "hooks": [{"name": h["name"], "save": float(h["save"])} for h in hooks],
+        "hooks": [{"name": h["name"], "save": float(h["save"])} for h in hooks]
+                 if hooks is not None else None,
         "seo_ideas": top,
     })
 
