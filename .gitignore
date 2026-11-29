@@ -44,3 +44,8 @@ scripts/out/
 .gh-run-*.zip
 .tmp_*.py
 .agents/
+
+# Archivio privato separato (Paris769/spesasmart-app): app, carrello, documenti interni
+privato/
+mobile/
+cart-adapters/
