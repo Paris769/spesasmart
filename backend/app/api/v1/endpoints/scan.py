@@ -7,6 +7,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
+from app.services.product_facts import facts_per_barcode
 from app.core.barcodes import barcode_candidates
 from app.core.feature_gates import require_price_reports
 from app.core.freshness import fresh_price_sql
@@ -121,6 +122,7 @@ async def scan_barcode(
         # sta cercando.
         p["sconto_affermabile"] = sconto_affermabile_di(p)
 
+    product["facts"] = await facts_per_barcode(db, product.get("barcode"))
     return {
         "product": product,
         "prices": prezzi,

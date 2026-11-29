@@ -33,7 +33,8 @@ def test_get_catalog_only(present):
     product = {"id": "00000000-0000-0000-0000-000000000001", "name": "Latte"} if present else None
     db = ReadOnlyDB(product)
     result = asyncio.run(scan.scan_barcode("8000500310427", lat=45, lng=9, radius_km=5, db=db))
-    assert result["product"] == product
+    # Senza barcode nel prodotto la scheda Open Food Facts non si cerca.
+    assert result["product"] == ({**product, "facts": None} if present else None)
     assert result["prices"] == []
     if not present:
         assert result["message"] == "Prodotto non trovato"

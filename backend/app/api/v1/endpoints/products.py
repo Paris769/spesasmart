@@ -7,6 +7,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.freshness import fresh_price_sql, stale_price_sql
 from app.db.session import get_db
+from app.services.product_facts import facts_per_barcode
 from app.core.price_origin import (
     descrizione as origine_descrizione,
     descrizione_di,
@@ -918,6 +919,8 @@ async def get_product(
     prices = available_prices or [float(o["price"]) for o in offer_list]
     return {
         **dict(row),
+        # Scheda Open Food Facts (tabella separata, ODbL); None se assente.
+        "facts": await facts_per_barcode(db, row["barcode"]),
         "min_price": min(prices) if prices else None,
         "max_price": max(prices) if prices else None,
         "store_count": len(offer_list),

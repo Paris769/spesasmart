@@ -86,14 +86,40 @@ function Voto({ etichetta, voto }: { etichetta: string; voto: string }) {
   );
 }
 
-export default function SchedaOpenFoodFacts({ barcode }: { barcode: string | null | undefined }) {
+/** Scheda gia' importata dal nostro servizio (tabella product_facts). */
+export interface FactsServizio {
+  nutriscore_grade: string | null;
+  nova_group: number | null;
+  ecoscore_grade: string | null;
+  allergens: string[];
+  additives: string[];
+}
+
+function daServizio(f: FactsServizio): Scheda {
+  return mappa({
+    nutriscore_grade: f.nutriscore_grade,
+    nova_group: f.nova_group,
+    ecoscore_grade: f.ecoscore_grade,
+    allergens_tags: f.allergens.map((a) => `en:${a}`),
+    additives_tags: f.additives.map((a) => `en:${a.toLowerCase()}`),
+  });
+}
+
+export default function SchedaOpenFoodFacts({
+  barcode,
+  iniziale,
+}: {
+  barcode: string | null | undefined;
+  /** Se il servizio ha gia' la scheda, niente richiesta dal browser. */
+  iniziale?: FactsServizio | null;
+}) {
   const codice = (barcode || "").replace(/\D/g, "");
   const valido = /^\d{8,14}$/.test(codice);
-  const [stato, setStato] = useState<"attesa" | "ok" | "assente" | "errore">("attesa");
-  const [scheda, setScheda] = useState<Scheda | null>(null);
+  const [stato, setStato] = useState<"attesa" | "ok" | "assente" | "errore">(iniziale ? "ok" : "attesa");
+  const [scheda, setScheda] = useState<Scheda | null>(iniziale ? daServizio(iniziale) : null);
 
   useEffect(() => {
-    if (!valido) return;
+    if (!valido || iniziale) return;
     const memoria = leggiMemoria(codice);
     if (memoria) {
       setScheda(memoria.scheda);
@@ -113,7 +139,7 @@ export default function SchedaOpenFoodFacts({ barcode }: { barcode: string | nul
       })
       .catch(() => { if (!controllo.signal.aborted) setStato("errore"); });
     return () => controllo.abort();
-  }, [codice, valido]);
+  }, [codice, valido, iniziale]);
 
   if (!valido || stato === "attesa" || stato === "errore") return null;
 

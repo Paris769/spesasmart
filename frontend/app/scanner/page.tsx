@@ -127,7 +127,7 @@ function BarcodeTab({ location, radiusKm }: { location: any; radiusKm: number })
               </div>
             </div>
           )}
-          {resultBarcode && <SchedaOpenFoodFacts barcode={resultBarcode} />}
+          {resultBarcode && <SchedaOpenFoodFacts barcode={resultBarcode} iniziale={result.product?.facts ?? null} />}
           {result.prices?.length > 0 && (
             <>
               <p className="text-sm text-gray-600">
