@@ -126,7 +126,8 @@ def test_parse_text_forma_del_contratto(api, abbinatore):
     assert out["items_count"] == 3 and out["parser_version"] == "1"
     for articolo in out["items"]:
         assert set(articolo) == {
-            "name", "quantity", "unit_price", "total_price", "discount", "raw", "matched_product", "match_confidence",
+            "name", "quantity", "unit_price", "total_price", "discount", "raw", "kind", "barcode",
+            "matched_product", "match_confidence",
         }
     latte, pane, shopper = out["items"]
     assert (latte["name"], latte["quantity"], latte["unit_price"], latte["total_price"], latte["discount"]) == (
@@ -140,6 +141,32 @@ def test_parse_text_forma_del_contratto(api, abbinatore):
     assert latte["match_confidence"] == "fuzzy"
     assert pane["matched_product"]["barcode"] is None and pane["match_confidence"] == "exact"
     assert shopper["matched_product"] is None and shopper["match_confidence"] == "none"
+    # Tipo di riga e codice a barre letto sullo scontrino, come li da' il parser.
+    assert [a["kind"] for a in out["items"]] == ["product", "product", "bag"]
+    assert [a["barcode"] for a in out["items"]] == [None, None, None]
+
+
+def test_parse_text_riporta_tipo_di_riga_e_codice_a_barre_del_parser(api, monkeypatch):
+    articoli = [
+        {"name": "ACQUA NATURALE", "quantity": 1, "unit_price": 0.35, "total_price": 0.35, "discount": 0.0,
+         "raw": "8001120891234 ACQUA NATURALE 0,35", "kind": "product", "barcode": "8001120891234"},
+        {"name": "CAUZIONE", "quantity": 1, "unit_price": 0.1, "total_price": 0.1, "discount": 0.0,
+         "raw": "CAUZIONE 0,10", "kind": "deposit", "barcode": None},
+    ]
+    scontrino = {
+        "store_name": None, "store_address": None, "store_chain": None, "chain_slug": None,
+        "purchase_date": None, "purchase_time": None, "total_amount": 0.45, "items": articoli,
+        "items_count": 2, "sum_items": 0.45, "total_check": "ok", "warnings": [], "parser_version": "1",
+    }
+    monkeypatch.setattr(receipts_text, "parse_receipt_text", lambda righe: scontrino)
+    monkeypatch.setattr(receipts_text, "match_purchase_items", AsyncMock(return_value=[
+        {"product_id": None, "product_name": None, "product_brand": None, "image_url": None,
+         "match_confidence": "none"},
+    ]))
+    out = api.client.post(PARSE, json={"lines": ["x"]}).json()
+    assert [(a["kind"], a["barcode"]) for a in out["items"]] == [
+        ("product", "8001120891234"), ("deposit", None),
+    ]
 
 
 def test_parse_text_non_cerca_nel_catalogo_sacchetti_e_reparti(api, abbinatore):

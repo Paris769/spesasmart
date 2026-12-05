@@ -37,6 +37,8 @@ class Sessioni:
     """Fabbrica di sessioni finte al posto di lists._quick_sessions.
 
     `righe`: {testo della voce in minuscolo, oppure product_id: [righe]}.
+    Una chiave (query, testo) vale solo per quella query: serve a distinguere
+    la query normale da quella di riserva (candidati solo tra i prodotti in zona).
     Ogni lettura dura `ritardo` secondi, cosi' si vede chi legge insieme a chi.
     """
 
@@ -87,7 +89,7 @@ class _Sessione:
                 await asyncio.sleep(f.ritardo)
             if f.errore:
                 raise f.errore
-            righe = f.righe.get(chiave, [])
+            righe = f.righe.get((statement, chiave), f.righe.get(chiave, []))
         finally:
             self.in_corso -= 1
             f.insieme -= 1
@@ -217,7 +219,72 @@ def test_voce_non_trovata_resta_in_cache(monkeypatch):
 
     out = asyncio.run(prova())
     assert out["not_found"] == ["zz introvabile"] and out["cache"] == {"hits": 1, "misses": 0}
-    assert len(sessioni.letture) == 1
+    # Due letture, una volta sola: la query normale e quella di riserva.
+    assert len(sessioni.letture) == 2
+    assert [st for st, _ in sessioni.parametri] == [lists._QUICK_ITEM_SQL, lists._QUICK_ITEM_ZONA_SQL]
+
+
+# ── Parola comune: gli 80 nomi piu' simili non hanno prezzi in zona ─────────
+
+def test_voce_comune_senza_righe_riprova_tra_i_prodotti_in_zona(monkeypatch):
+    # "latte" e "birra" in produzione (2026-12-05): la query normale tornava
+    # vuota perche' nessuno degli 80 candidati era in vendita in zona.
+    sessioni = _usa(monkeypatch, Sessioni({
+        (lists._QUICK_ITEM_ZONA_SQL, "latte"): [_riga("f1", "famila", 0.97, "latte")],
+        "pane": [_riga("f1", "famila", 0.55, "pane")],
+    }))
+
+    async def prova():
+        return await lists.optimize_quick(_body(["Latte", "pane"])), await lists.optimize_quick(_body(["Latte", "pane"]))
+
+    prima, dopo = asyncio.run(prova())
+    assert prima["not_found"] == [] and prima["n_findable"] == 2
+    assert prima["best_single"]["items"][0]["match_type"] == "text"
+    per_voce = {}
+    for st, p in sessioni.parametri:
+        per_voce.setdefault(p["q"], []).append((st, p))
+    # La riserva parte solo per la voce rimasta vuota, con gli stessi parametri.
+    assert [st for st, _ in per_voce["pane"]] == [lists._QUICK_ITEM_SQL]
+    (st1, p1), (st2, p2) = per_voce["latte"]
+    assert (st1, st2) == (lists._QUICK_ITEM_SQL, lists._QUICK_ITEM_ZONA_SQL)
+    assert p1 == p2 and _bind(st2) == set(p2)
+    # Tutte e due le letture restano in cache.
+    assert prima["cache"] == {"hits": 0, "misses": 2} and dopo["cache"] == {"hits": 2, "misses": 0}
+    assert len(sessioni.letture) == 3 and _senza_tempi(prima) == _senza_tempi(dopo)
+
+
+def test_la_riserva_usa_la_copia_del_catalogo_e_la_sessione_esplicita(monkeypatch):
+    sessioni = _usa(monkeypatch, Sessioni({}))
+    _accendi_indice(monkeypatch, TESTI, pronto=True)
+    asyncio.run(lists.optimize_quick(_body(["latte"])))
+    (st1, p1), (st2, p2) = sessioni.parametri
+    assert (st1, st2) == (lists._QUICK_ITEM_IDS_SQL, lists._QUICK_ITEM_IDS_ZONA_SQL)
+    assert p1 == p2 and _bind(st2) == set(p2) and p2["q_ids"] == [TESTI[0][0], TESTI[1][0]]
+    # Con una sessione passata a mano: stessa regola, senza cache.
+    db = DbEsplicito([[], [_riga("f1", "famila", 0.97, "latte")]])
+    out = asyncio.run(lists.optimize_quick(_body(["latte"]), db=db))
+    assert db.chiamate == 2 and out["not_found"] == []
+
+
+@pytest.mark.parametrize("normale, riserva", [
+    ("_QUICK_ITEM_SQL", "_QUICK_ITEM_ZONA_SQL"), ("_QUICK_ITEM_IDS_SQL", "_QUICK_ITEM_IDS_ZONA_SQL"),
+])
+def test_la_query_di_riserva_e_quella_normale_piu_il_prezzo_in_zona(normale, riserva):
+    normale, riserva = getattr(lists, normale).text, getattr(lists, riserva).text
+    assert lists._IN_ZONA_SQL not in normale and riserva.replace(lists._IN_ZONA_SQL, "") == normale
+    sql = " ".join(riserva.split())
+    in_zona = " ".join(lists._IN_ZONA_SQL.split())
+    # La condizione sta tra i candidati, prima del taglio a 80...
+    assert sql.index("!~ :required_re) " + in_zona) < sql.index("LIMIT 80")
+    # ...guarda i prezzi per prodotto e solo nei negozi della zona, con le
+    # stesse regole del SELECT finale, e resta una sottoquery (OFFSET 0).
+    assert in_zona.startswith("AND EXISTS ( SELECT 1 FROM prices pr JOIN stores s")
+    assert "WHERE pr.product_id = p.id AND pr.is_current = TRUE AND pr.store_id = ANY(ARRAY( SELECT zs.id" in in_zona
+    for regola in (lists._PREZZO_VALIDO_SQL, lists._PROMO_NON_SCADUTA_SQL):
+        regola = " ".join(regola.split())
+        assert regola in in_zona and sql.count(regola) == 2
+    assert in_zona.endswith("OFFSET 0 )")
+    assert not re.search(r":[a-z_]+::", riserva)
 
 
 # ── Letture in parallelo, ma poche ──────────────────────────────────────────
@@ -675,7 +742,8 @@ def test_quick_warm_tronca_come_optimize(monkeypatch):
         return risposta
 
     assert asyncio.run(prova()) == {"accepted": 40}
-    assert len(sessioni.letture) == 40
+    # Nessuna voce ha righe: per ognuna anche la query di riserva.
+    assert len(sessioni.letture) == 80 and len(set(sessioni.letture)) == 40
 
 
 # ── articoli: i prodotti di ogni negozio del piano netto ────────────────────
@@ -798,7 +866,8 @@ def test_le_query_ricevono_tutti_e_soli_i_loro_parametri(monkeypatch):
     # solo in produzione. Qui si confrontano i nomi nella query con quelli passati.
     sessioni = _usa(monkeypatch, Sessioni({}))
     asyncio.run(lists.optimize_quick(_body([lists.QuickItem(query="Caffè macinato", product_id=PID)])))
-    (per_id, parametri_id), (per_testo, parametri_testo) = sessioni.parametri
+    (per_id, parametri_id), (per_testo, parametri_testo), (riserva, parametri_riserva) = sessioni.parametri
+    assert riserva is lists._QUICK_ITEM_ZONA_SQL and _bind(riserva) == set(parametri_riserva)
     assert per_id is lists._QUICK_ITEM_BY_ID_SQL and per_testo is lists._QUICK_ITEM_SQL
     assert _bind(per_id) == set(parametri_id)
     assert _bind(per_testo) == set(parametri_testo)
@@ -1052,3 +1121,24 @@ def test_quick_warm_carica_anche_la_copia(monkeypatch):
     # La scaldatura non aspetta la copia (usa il LIKE), ma la fa leggere.
     assert caricamenti == [1] and sessioni.parametri[0][0] is lists._QUICK_ITEM_SQL
     assert lists._indice_prodotti.pronto
+
+
+def test_esclusioni_anche_con_piu_parole():
+    """ "tonno rio mare" esclude il pate'; se l'utente lo scrive, no."""
+    import re as _re
+
+    from app.api.v1.endpoints.lists import _irrelevant_regex
+
+    def esclude(query: str, nome: str) -> bool:
+        posix = _irrelevant_regex(query)
+        if posix == r"$^":
+            return False
+        py = posix.replace("[^[:alnum:]_]", r"\W").replace("[[:alnum:]_]", r"\w")
+        return _re.search(py, nome.lower()) is not None
+
+    assert esclude("tonno rio mare", "Rio Mare Paté Tonno 100 g")
+    assert not esclude("tonno rio mare", "Rio Mare Tonno all'Olio di Oliva 3x80 g")
+    assert not esclude("tonno rio mare pate", "Rio Mare Paté Tonno 100 g")
+    assert not esclude("pasta sfoglia", "Pasta Sfoglia Rotonda 230 g")
+    assert not esclude("caffe latte", "Caffe Latte 250 ml")
+    assert esclude("latte", "Latte Detergente Corpo")

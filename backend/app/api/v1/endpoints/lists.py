@@ -69,7 +69,7 @@ def _word_regex(q: str) -> str:
 
 def _irrelevant_regex(q: str) -> str:
     tokens = _search_tokens(q)
-    if len(tokens) != 1:
+    if not tokens:
         return r"$^"
     exclusions = {
         "caffe": [
@@ -102,7 +102,20 @@ def _irrelevant_regex(q: str) -> str:
         "pomodori": [r"gatto", r"gatti", r"cane", r"cani", r"purina", r"gourmet", r"mao", r"pat[eé]", r"bao", r"filettini", r"senior", r"almo", r"nature", r"hydration", r"hfc", r"noodles", r"fusian", r"maggi", r"croccant[[:alnum:]_]*", r"pet[[:alnum:]_]*"],
         "mele": [r"aceto", r"salsa", r"succo", r"nettare", r"omogeneizzat[[:alnum:]_]*", r"confettura", r"composta", r"biscott[[:alnum:]_]*", r"grancereale", r"mirtilli", r"nocciol[[:alnum:]_]*"],
     }
-    parts = exclusions.get(tokens[0], [])
+    # Le esclusioni valgono anche con piu' parole ("tonno rio mare" non deve
+    # diventare il pate' di tonno), tranne quelle che l'utente ha scritto lui
+    # stesso ("tonno pate'", "pasta sfoglia", "caffe latte").
+    frase = " ".join(tokens)
+    parts: list[str] = []
+    for tok in tokens:
+        for escl in exclusions.get(tok, []):
+            py = escl.replace("[[:alnum:]_]", r"\w")
+            try:
+                richiesta = re.search(r"(^|\W)(" + py + r")(\W|$)", frase) is not None
+            except re.error:
+                richiesta = False
+            if not richiesta and escl not in parts:
+                parts.append(escl)
     if not parts:
         return r"$^"
     return r"(^|[^[:alnum:]_])(" + "|".join(parts) + r")([^[:alnum:]_]|$)"
@@ -354,8 +367,52 @@ _PREFILTER_SQL = (
 # Gli ORDER BY finiscono con gli id: a parita' di pertinenza e di prezzo la
 # scelta era lasciata al caso, e la stessa lista poteva dare due prodotti
 # diversi in due chiamate di seguito (visto succedere). Ora e' stabile.
-def _quick_item_sql(prefiltro: str):
-    """La query di una voce, con il prefiltro dei candidati dato (vedi sotto)."""
+#
+# 4. `LIMIT 80` taglia i candidati PRIMA di guardare i prezzi: restano gli 80
+#    nomi piu' simili alla voce in tutto il catalogo nazionale, che abbiano o
+#    no un prezzo nei negozi della zona. Per una parola sola e molto comune
+#    ("latte", "birra": migliaia di prodotti) quegli 80 sono i nomi piu' corti
+#    e generici, e puo' non essercene nessuno in vendita qui: la voce
+#    risultava "non trovata" pur con decine di prodotti a scaffale (visto il
+#    2026-12-05 a Crema e a Milano). Quando la query torna vuota la si ripete
+#    quindi con `solo_in_zona` (vedi _leggi_voce): tra i candidati entra solo
+#    chi ha almeno un prezzo valido in zona, e gli 80 si scelgono tra quelli.
+#    Costa un accesso all'indice dei prezzi per OGNI prodotto che contiene la
+#    parola, per questo non e' la query di tutti i giorni.
+_PREZZO_VALIDO_SQL = f"""pr.price >= :min_valid_price
+      AND NOT pr.quarantined
+      AND {_FRESH_SQL}"""
+_PROMO_NON_SCADUTA_SQL = """(
+            pr.promo_expires IS NULL
+            OR pr.promo_expires >= (now() AT TIME ZONE 'Europe/Rome')::date
+          )"""
+# "Ha almeno un prezzo che la query accetterebbe in un negozio della zona":
+# le stesse condizioni del SELECT finale. OFFSET 0 la tiene una sottoquery
+# valutata prodotto per prodotto, sull'indice prices(product_id, store_id):
+# senza, Postgres puo' trasformarla in un join e leggere tutti i prezzi
+# correnti. Sta in fondo al WHERE dei candidati: si calcola solo per i
+# prodotti che hanno gia' passato il match sul testo.
+_IN_ZONA_SQL = f"""
+          AND EXISTS (
+              SELECT 1
+              FROM prices pr
+              JOIN stores s ON pr.store_id = s.id AND s.is_active = TRUE
+              JOIN chains c ON s.chain_id = c.id
+              WHERE pr.product_id = p.id AND pr.is_current = TRUE
+                AND pr.store_id = ANY({_NEGOZI_ZONA_SQL})
+                AND {_PREZZO_VALIDO_SQL}
+                AND {_PROMO_NON_SCADUTA_SQL}
+              OFFSET 0
+          )"""
+
+
+def _quick_item_sql(prefiltro: str, solo_in_zona: bool = False):
+    """La query di una voce, con il prefiltro dei candidati dato (vedi sotto).
+
+    Con `solo_in_zona` i candidati sono solo prodotti con un prezzo valido in
+    un negozio della zona (punto 4 del commento sopra).
+    """
+    in_zona = _IN_ZONA_SQL if solo_in_zona else ""
     return text(f"""
     WITH candidates AS MATERIALIZED (
         SELECT p.*,
@@ -383,7 +440,7 @@ def _quick_item_sql(prefiltro: str):
                     @@ plainto_tsquery('simple', :q_tsquery)
             )
           AND NOT (:has_irrelevant AND lower(p.name || ' ' || COALESCE(p.brand, '')) ~ :irrelevant_re)
-          AND NOT (:has_required AND lower(p.name || ' ' || COALESCE(p.brand, '')) !~ :required_re)
+          AND NOT (:has_required AND lower(p.name || ' ' || COALESCE(p.brand, '')) !~ :required_re){in_zona}
         ORDER BY match_rank DESC, similarity(p.name, :q) DESC, p.updated_at DESC NULLS LAST, p.id
         LIMIT 80
     )
@@ -421,9 +478,7 @@ def _quick_item_sql(prefiltro: str):
                   AND pr.store_id = ANY({_NEGOZI_ZONA_SQL})
     JOIN stores s  ON pr.store_id = s.id   AND s.is_active = TRUE
     JOIN chains c  ON s.chain_id = c.id
-    WHERE pr.price >= :min_valid_price
-      AND NOT pr.quarantined
-      AND {_FRESH_SQL}
+    WHERE {_PREZZO_VALIDO_SQL}
       -- Una promo SCADUTA non entra nel piano carrello. La selezione e'
       -- `ORDER BY pr.price ASC`, quindi la riga piu' economica vince: senza
       -- questo filtro un'offerta finita ma ancora is_current e fresca veniva
@@ -432,10 +487,7 @@ def _quick_item_sql(prefiltro: str):
       -- filtro di offers.py e offers_rebuild.py, sullo stesso calendario
       -- civile italiano che usa price_origin (CURRENT_DATE sarebbe il fuso
       -- della sessione Postgres, UTC su Supabase).
-      AND (
-            pr.promo_expires IS NULL
-            OR pr.promo_expires >= (now() AT TIME ZONE 'Europe/Rome')::date
-          )
+      AND {_PROMO_NON_SCADUTA_SQL}
       AND {_ZONA_SQL}
     -- Con strategia "availability" (:prefer_stock) il prodotto in stock vince a
     -- parità di pertinenza; altrimenti conta solo prezzo. NULL trattato come
@@ -454,9 +506,12 @@ _QUICK_ITEM_SQL = _quick_item_sql(_PREFILTRO_LIKE)
 # quelli che contengono la parola. Il LIKE resta come condizione: e' gratis
 # sulle poche righe lette, e cosi' una copia in memoria non aggiornata puo'
 # al massimo far mancare un prodotto, mai aggiungerne uno.
-_QUICK_ITEM_IDS_SQL = _quick_item_sql(
-    f"pp.id = ANY(CAST(CAST(:q_ids AS text[]) AS uuid[])) AND {_PREFILTRO_LIKE}"
-)
+_PREFILTRO_IDS = f"pp.id = ANY(CAST(CAST(:q_ids AS text[]) AS uuid[])) AND {_PREFILTRO_LIKE}"
+_QUICK_ITEM_IDS_SQL = _quick_item_sql(_PREFILTRO_IDS)
+# Le due query di riserva per quando quelle sopra tornano vuote (punto 4):
+# stessi parametri, candidati scelti solo tra i prodotti in vendita in zona.
+_QUICK_ITEM_ZONA_SQL = _quick_item_sql(_PREFILTRO_LIKE, solo_in_zona=True)
+_QUICK_ITEM_IDS_ZONA_SQL = _quick_item_sql(_PREFILTRO_IDS, solo_in_zona=True)
 
 
 # Variante per prodotto SCELTO: stesso prodotto (p.id) confrontato tra i negozi.
@@ -751,21 +806,25 @@ def _parametri_testo(ql: str) -> dict:
     }
 
 
-def _query_testo(ql: str, usa_indice: bool) -> tuple:
+def _query_testo(ql: str, usa_indice: bool, solo_in_zona: bool = False) -> tuple:
     """(query, bind param) del match testuale di una voce.
 
     Con `usa_indice` i candidati si scremano in memoria e la query legge solo
     quegli id; altrimenti (o se la ricerca in memoria non si puo' usare) e'
     la query con il LIKE su tutti i prodotti. Il risultato e' lo stesso: la
     chiave di cache non cambia.
+
+    `solo_in_zona` chiede la query di riserva (_QUICK_ITEM_ZONA_SQL): stessi
+    parametri, risultato diverso, e quindi un'altra chiave di cache.
     """
     parametri = _parametri_testo(ql)
     if usa_indice and _indice_prodotti is not None:
         ago = parametri["q_like"].strip("%")
         ids = _indice_prodotti.cerca(ago, _INDICE_MAX_ID) if ago else None
         if ids is not None:
-            return _QUICK_ITEM_IDS_SQL, {**parametri, "q_ids": ids}
-    return _QUICK_ITEM_SQL, parametri
+            sql = _QUICK_ITEM_IDS_ZONA_SQL if solo_in_zona else _QUICK_ITEM_IDS_SQL
+            return sql, {**parametri, "q_ids": ids}
+    return (_QUICK_ITEM_ZONA_SQL if solo_in_zona else _QUICK_ITEM_SQL), parametri
 
 
 async def _leggi_voce(
@@ -794,12 +853,22 @@ async def _leggi_voce(
 
     ql = it.query.strip().lower()
 
-    def prepara() -> tuple:
-        sql, parametri_testo = _query_testo(ql, usa_indice)
+    def prepara(solo_in_zona: bool = False) -> tuple:
+        sql, parametri_testo = _query_testo(ql, usa_indice, solo_in_zona)
         return sql, {**parametri_testo, **parametri}
 
     righe, testo_dalla_cache = await leggi(("testo", ql) + chiave_zona, prepara)
-    return righe, "text", dalla_cache and testo_dalla_cache
+    dalla_cache = dalla_cache and testo_dalla_cache
+    if not righe:
+        # Nessuno degli 80 nomi piu' simili ha un prezzo in zona: succede con
+        # le parole piu' comuni ("latte", "birra"). Si riprova scegliendo i
+        # candidati solo tra i prodotti in vendita qui (vedi il punto 4 sopra
+        # _quick_item_sql). Anche questo esito resta in cache, vuoto compreso.
+        righe, zona_dalla_cache = await leggi(
+            ("testo-zona", ql) + chiave_zona, lambda: prepara(solo_in_zona=True)
+        )
+        dalla_cache = dalla_cache and zona_dalla_cache
+    return righe, "text", dalla_cache
 
 
 async def _leggi_voci(

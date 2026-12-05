@@ -307,6 +307,10 @@ async def parse_text(body: ParseTextRequest, db: AsyncSession = Depends(get_db))
                 "total_price": articolo["total_price"],
                 "discount": articolo["discount"],
                 "raw": articolo["raw"],
+                # Tipo di riga ("product", "bag", "deposit", "generic") e codice
+                # a barre letto sullo scontrino: il parser li calcola gia'.
+                "kind": articolo["kind"],
+                "barcode": articolo["barcode"],
                 "matched_product": aggancio["matched_product"],
                 "match_confidence": aggancio["match_confidence"],
             }
