@@ -134,7 +134,11 @@ async def ensure_schema(conn: asyncpg.Connection) -> None:
     )
 
 
-async def run_esselunga(conn: asyncpg.Connection, dry_run: bool, discover_only: bool) -> None:
+# Le funzioni run_* ritornano il numero di prezzi scritti dalla catena, oppure
+# None quando il job per sua natura non scrive prezzi (solo discovery negozi,
+# manutenzione): vedi il controllo "zero prezzi" in main().
+
+async def run_esselunga(conn: asyncpg.Connection, dry_run: bool, discover_only: bool) -> int | None:
     async with httpx.AsyncClient() as client:
         spider = EsselungaSpider(client, conn, dry_run=dry_run or discover_only)
 
@@ -148,87 +152,87 @@ async def run_esselunga(conn: asyncpg.Connection, dry_run: bool, discover_only: 
                     city = s.get("city") or s.get("citta") or s.get("comune")
                     cap  = s.get("zipCode") or s.get("cap")
                     print(f"  id={sid:<6}  {name or '?':<35}  {city or '?':<20}  CAP={cap}")
-            return
+            return None
 
-        await spider.run()
+        return await spider.run()
 
 
 async def run_conad(
     conn: asyncpg.Connection, dry_run: bool, discover_only: bool = False
-) -> None:
+) -> int | None:
     async with httpx.AsyncClient() as client:
         spider = ConadSpider(client, conn, dry_run=dry_run)
         if discover_only:
             count = await spider.discover_stores()
             logging.getLogger("runner").info("Negozi Conad upsert: %d", count)
-        else:
-            await spider.run()
+            return None
+        return await spider.run()
 
 
-async def run_carrefour(conn: asyncpg.Connection, dry_run: bool) -> None:
+async def run_carrefour(conn: asyncpg.Connection, dry_run: bool) -> int | None:
     async with httpx.AsyncClient() as client:
         spider = CarrefourSpider(client, conn, dry_run=dry_run)
-        await spider.run()
+        return await spider.run()
 
 
 async def run_eurospin(
     conn: asyncpg.Connection, dry_run: bool, discover_only: bool
-) -> None:
+) -> int | None:
     async with httpx.AsyncClient() as client:
         spider = EurospinSpider(client, conn, dry_run=dry_run)
         if discover_only:
             count = await spider.discover_stores()
             print(f"\n=== Negozi Eurospin upsert: {count} ===")
-        else:
-            await spider.run()
+            return None
+        return await spider.run()
 
 
 async def run_iper(
     conn: asyncpg.Connection, dry_run: bool, discover_only: bool
-) -> None:
+) -> int | None:
     async with httpx.AsyncClient() as client:
         spider = IperSpider(client, conn, dry_run=dry_run)
         if discover_only:
             count = await spider.discover_stores()
             print(f"\n=== Negozi Iper upsert: {count} ===")
-        else:
-            await spider.run()
+            return None
+        return await spider.run()
 
 
-async def run_coop(conn: asyncpg.Connection, dry_run: bool) -> None:
+async def run_coop(conn: asyncpg.Connection, dry_run: bool) -> int | None:
     async with httpx.AsyncClient() as client:
         spider = CoopSpider(client, conn, dry_run=dry_run)
-        await spider.run()
+        return await spider.run()
 
 
-async def run_pam(conn: asyncpg.Connection, dry_run: bool) -> None:
+async def run_pam(conn: asyncpg.Connection, dry_run: bool) -> int | None:
     async with httpx.AsyncClient() as client:
         spider = PamSpider(client, conn, dry_run=dry_run)
-        await spider.run()
+        return await spider.run()
 
 
-async def run_penny(conn: asyncpg.Connection, dry_run: bool) -> None:
+async def run_penny(conn: asyncpg.Connection, dry_run: bool) -> int | None:
     async with httpx.AsyncClient() as client:
         spider = PennySpider(client, conn, dry_run=dry_run)
-        await spider.run()
+        return await spider.run()
 
 
-async def run_aldi(conn: asyncpg.Connection, dry_run: bool) -> None:
+async def run_aldi(conn: asyncpg.Connection, dry_run: bool) -> int | None:
     async with httpx.AsyncClient() as client:
         spider = AldiSpider(client, conn, dry_run=dry_run)
-        await spider.run()
+        return await spider.run()
 
 
-async def run_lidl(conn: asyncpg.Connection, dry_run: bool) -> None:
+async def run_lidl(conn: asyncpg.Connection, dry_run: bool) -> int | None:
     async with httpx.AsyncClient() as client:
         spider = LidlSpider(client, conn, dry_run=dry_run)
-        await spider.run()
+        return await spider.run()
 
 
-async def run_md(conn: asyncpg.Connection, dry_run: bool) -> None:
+async def run_md(conn: asyncpg.Connection, dry_run: bool) -> int | None:
     async with httpx.AsyncClient() as client:
         spider = MdSpider(client, conn, dry_run=dry_run)
-        await spider.run()
+        return await spider.run()
 
 
 async def run_famila(
@@ -244,6 +248,9 @@ async def run_famila(
         #     price_spider = CosiComodoSpider(client, conn, dry_run=dry_run)
         #     await price_spider.scrape_prices()
         _ = discover_only  # discovery sempre eseguita finché il price-scrape è off
+        # None e non 0: questo job oggi aggiorna solo i negozi, quindi "nessun
+        # prezzo scritto" e' il suo esito normale e non deve farlo fallire.
+        return None
 
 
 async def prepare_connection(max_attempts: int = 10) -> asyncpg.Connection:
@@ -270,36 +277,40 @@ async def prepare_connection(max_attempts: int = 10) -> asyncpg.Connection:
     raise RuntimeError("Connessione DB non disponibile")
 
 
-async def run_chain(conn: asyncpg.Connection, chain: str, args: argparse.Namespace) -> None:
+async def run_chain(
+    conn: asyncpg.Connection, chain: str, args: argparse.Namespace
+) -> int | None:
+    """Esegue una catena. Ritorna i prezzi scritti, o None se il job non ne
+    scrive per natura (discovery negozi, immagini, dedup, prune)."""
     if chain == "esselunga":
-        await run_esselunga(conn, args.dry_run, args.discover_only)
+        return await run_esselunga(conn, args.dry_run, args.discover_only)
     elif chain == "conad":
-        await run_conad(conn, args.dry_run, args.discover_only)
+        return await run_conad(conn, args.dry_run, args.discover_only)
     elif chain == "carrefour":
-        await run_carrefour(conn, args.dry_run)
+        return await run_carrefour(conn, args.dry_run)
     elif chain == "eurospin":
-        await run_eurospin(conn, args.dry_run, args.discover_only)
+        return await run_eurospin(conn, args.dry_run, args.discover_only)
     elif chain == "iper":
-        await run_iper(conn, args.dry_run, args.discover_only)
+        return await run_iper(conn, args.dry_run, args.discover_only)
     elif chain == "coop":
-        await run_coop(conn, args.dry_run)
+        return await run_coop(conn, args.dry_run)
     elif chain == "pam":
-        await run_pam(conn, args.dry_run)
+        return await run_pam(conn, args.dry_run)
     elif chain == "penny":
-        await run_penny(conn, args.dry_run)
+        return await run_penny(conn, args.dry_run)
     elif chain == "aldi":
-        await run_aldi(conn, args.dry_run)
+        return await run_aldi(conn, args.dry_run)
     elif chain == "lidl":
-        await run_lidl(conn, args.dry_run)
+        return await run_lidl(conn, args.dry_run)
     elif chain == "md":
-        await run_md(conn, args.dry_run)
+        return await run_md(conn, args.dry_run)
     elif chain == "famila":
-        await run_famila(conn, args.dry_run, args.discover_only)
+        return await run_famila(conn, args.dry_run, args.discover_only)
     elif chain == "cosicomodo":
         # Scrapa solo i prezzi CosiComodo (senza ri-discovery negozi Famila)
         async with httpx.AsyncClient() as client:
             spider = CosiComodoSpider(client, conn, dry_run=args.dry_run)
-            await spider.scrape_prices()
+            return await spider.scrape_prices()
     elif chain == "images":
         # Arricchimento immagini mancanti da Open Food Facts
         await enrich_images(conn, dry_run=args.dry_run)
@@ -314,6 +325,7 @@ async def run_chain(conn: asyncpg.Connection, chain: str, args: argparse.Namespa
             await prune_prices(conn)
     else:
         logging.warning("Chain '%s' non ancora implementata", chain)
+    return None
 
 
 async def main(args: argparse.Namespace) -> None:
@@ -339,10 +351,23 @@ async def main(args: argparse.Namespace) -> None:
                   "famila", "dedup"]
         )
 
+        # Catene che hanno finito "bene" senza scrivere nemmeno un prezzo:
+        # sito che blocca (406/403), redirect, struttura cambiata. Prima il
+        # job restava verde e i prezzi invecchiavano per settimane in silenzio.
+        senza_prezzi: list[str] = []
         for chain in chains:
             for attempt in range(2):
                 try:
-                    await run_chain(conn, chain, args)
+                    written = await run_chain(conn, chain, args)
+                    if written is not None and written <= 0:
+                        if args.dry_run:
+                            # In dry-run non tutti gli spider contano i prezzi.
+                            logging.warning("[DRY] '%s': 0 prezzi", chain)
+                        else:
+                            logging.error(
+                                "Catena '%s': 0 prezzi scritti — run fallito", chain
+                            )
+                            senza_prezzi.append(chain)
                     break
                 except (asyncpg.exceptions.CannotConnectNowError, asyncpg.exceptions.ReadOnlySQLTransactionError):
                     if attempt == 1:
@@ -355,6 +380,11 @@ async def main(args: argparse.Namespace) -> None:
                     conn = await prepare_connection()
     finally:
         await conn.close()
+
+    # Uscita non-zero solo alla fine: nel run 'all' le altre catene (e il
+    # dedup) devono comunque girare.
+    if senza_prezzi:
+        sys.exit("Errore: nessun prezzo scritto per: " + ", ".join(senza_prezzi))
 
 
 if __name__ == "__main__":

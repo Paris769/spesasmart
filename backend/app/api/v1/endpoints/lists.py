@@ -51,20 +51,197 @@ def _strip_accents(value: str) -> str:
 
 def _search_tokens(q: str) -> list[str]:
     normalized = _strip_accents(q.lower())
+    # "extra vergine" e "extravergine" sono la stessa parola: le catene la
+    # scrivono in tutti e due i modi (Esselunga staccata, Famila attaccata).
+    # Lo stesso si fa sul nome del prodotto (vedi _norm_sql).
+    normalized = re.sub(r"extra[ -]vergine", "extravergine", normalized)
     return [tok for tok in re.findall(r"[a-z0-9]+", normalized) if len(tok) >= 2]
 
 
+# Parole che non dicono quale prodotto e': articoli e preposizioni. Non sono
+# richieste nel nome ("tonno all'olio d'oliva" trova anche "Tonno in Olio di
+# Oliva") e non sono mai la "testa" della voce.
+_PAROLE_VUOTE = frozenset(
+    "di da del dello della dei degli delle il lo la le gli un uno una ed in "
+    "al allo alla all ai agli alle col con per".split()
+)
+
+# Marcatori di ingrediente / scopo / assenza. Nel NOME di un prodotto, cio'
+# che viene dopo uno di questi non e' il prodotto ma un suo ingrediente o il
+# suo uso: "Tigelle CON olio extravergine", "Biscotti AL latte", "Sugo PER
+# pasta", "Pepsi ZERO zucchero", "Maionese SENZA uova". Le ultime sono inizi
+# di parola (ripieno, ripiena, farciti...).
+_MARCATORI = (
+    "con", "col", "al", "allo", "alla", "all", "ai", "agli", "alle", "per",
+    "senza", "zero", "gusto", "aroma", "sapore",
+)
+_MARCATORI_INIZI = ("ripien", "farcit", "aromatizzat", "ricopert")
+
+# Parole che nel nome segnalano una VARIANTE del prodotto e non il prodotto
+# "liscio": chi scrive "coca cola" non vuole la Zero, chi scrive "caffe
+# lavazza" non vuole il decaffeinato, chi scrive "tonno rio mare" non vuole il
+# "tonno per pasta". Non escludono nulla: a parita' di negozio il prodotto
+# senza queste parole passa davanti (vedi `classe` in _quick_item_sql). Una
+# variante che l'utente ha scritto lui non conta ("coca cola zero").
+_VARIANTI = ("con", "per", "senza", "zero", "light", "gusto", "aroma", "sapore")
+_VARIANTI_INIZI = (
+    "decaf", "integral", "vegan", "vegetal", "ripien", "farcit", "aromatizzat",
+    "ricopert", "essiccat",
+)
+
+# Quantita' e unita' di misura: in un nome non aggiungono nulla al "che cos'e'".
+_QUANTITA_RE = r"[0-9]+(g|gr|kg|ml|cl|l|lt)?|x|g|gr|kg|ml|cl|l|lt|pz|pezzi"
+
+
+def _parole_chiave(q: str) -> list[str]:
+    """Le parole che il prodotto DEVE avere (nel nome o nella marca).
+
+    Sono le parole della voce meno articoli e preposizioni. Se la voce e'
+    fatta solo di quelle, restano tutte: meglio una ricerca rigida che vuota.
+    """
+    tokens = _search_tokens(q)
+    return [tok for tok in tokens if tok not in _PAROLE_VUOTE] or tokens
+
+
+def _testa(q: str) -> Optional[str]:
+    """La "testa" della voce: la prima parola che dice che cosa si vuole.
+
+    "uova le naturelle" -> uova; "tonno all'olio d'oliva rio mare" -> tonno
+    (olio e oliva vengono dopo "all'": li ha messi li' l'utente). None se
+    prima c'e' un marcatore ("senza glutine pasta"): in quel caso non si puo'
+    dire quale parola sia il prodotto, e la regola della testa non si applica.
+    """
+    for tok in _search_tokens(q):
+        if tok in _MARCATORI or tok.startswith(_MARCATORI_INIZI):
+            return None
+        if tok in _PAROLE_VUOTE or not tok.isalpha():
+            continue
+        return tok
+    return None
+
+
+def _parola_regex(tok: str) -> str:
+    # "caffe" resta "caff.": copre anche caffe' e caffè su testi non ripuliti.
+    return r"caff." if tok == "caffe" else re.escape(tok)
+
+
+def _frase_regex(q: str) -> str:
+    """Le parole della voce, in fila, separate da spazi o punteggiatura."""
+    return r"[[:space:][:punct:]]+".join(_parola_regex(tok) for tok in _search_tokens(q))
+
+
 def _word_regex(q: str) -> str:
+    if not _search_tokens(q):
+        return r"$^"
+    return r"(^|[^[:alnum:]_])" + _frase_regex(q) + r"([^[:alnum:]_]|$)"
+
+
+def _start_regex(q: str) -> str:
+    """Il nome COMINCIA con la voce ("latte" -> "Latte Milano ...")."""
+    if not _search_tokens(q):
+        return r"$^"
+    return r"^[^[:alnum:]_]*" + _frase_regex(q) + r"([^[:alnum:]_]|$)"
+
+
+def _pure_regex(q: str) -> str:
+    """Il nome e' SOLO la voce piu' quantita': "Nutella 750 g", "Banane".
+
+    E' il segnale piu' forte che il prodotto e' proprio quello chiesto e non
+    un derivato ("Nutella Biscuits", "Banane a fette essiccate").
+    """
     tokens = _search_tokens(q)
     if not tokens:
         return r"$^"
+    parole = "|".join(dict.fromkeys(_parola_regex(tok) for tok in tokens))
+    return r"^(\W*\y(" + parole + "|" + _QUANTITA_RE + r")\y)+\W*$"
+
+
+def _marker_regex(q: str) -> str:
+    """Cio' che, PRIMA della testa della voce, fa del prodotto un derivato.
+
+    Un marcatore di ingrediente/scopo (_MARCATORI), oppure la testa come voce
+    non prima di un elenco: subito dopo "e", una virgola, "+" o "&" ("Crepes
+    mozzarella E prosciutto cotto", "Pollo con riso, uova, mela"). Si applica
+    al pezzo di nome catturato da _head_prefix_regex.
+
+    Un marcatore che l'utente ha scritto lui non conta: per "mozzarella senza
+    lattosio", "Santa Lucia Senza Lattosio Mozzarella" e' il prodotto chiesto.
+    """
+    tokens = _search_tokens(q)
+    parole = [p for p in _MARCATORI if p not in tokens]
+    inizi = [p for p in _MARCATORI_INIZI if not any(tok.startswith(p) for tok in tokens)]
+    parts = [r"(\ye|[,+&])\W*$"]
+    if parole or inizi:
+        interi = [r"(" + "|".join(parole) + r")\y"] if parole else []
+        monchi = [r"(" + "|".join(inizi) + r")"] if inizi else []
+        parts.insert(0, r"\y(" + "|".join(interi + monchi) + r")")
+    return "|".join(parts)
+
+
+def _head_prefix_regex(q: str) -> str:
+    """Cattura cio' che nel nome sta PRIMA della testa della voce.
+
+    Se in quel pezzo c'e' un marcatore (_marker_regex) il prodotto e' un
+    DERIVATO: per "olio extravergine", in "Tigelle con olio extravergine" la
+    testa "olio" arriva dopo "con". Vale la prima volta che la testa compare
+    ("Latte con cacao e latte" non e' un derivato del latte). Se la testa non
+    e' nel nome (sta solo nella marca) l'espressione non cattura nulla e il
+    prodotto non e' un derivato.
+    """
+    testa = _testa(q)
+    if not testa:
+        return r"$^"
+    return r"^(.*?)\y" + re.escape(testa) + r"\y"
+
+
+def _has_head(q: str) -> bool:
+    return _testa(q) is not None
+
+
+def _variant_regex(q: str) -> str:
+    """Una parola di variante (_VARIANTI) che l'utente NON ha chiesto.
+
+    Non conta se l'ha scritta lui ("coca cola zero", "pasta integrale") ne' se
+    introduce una parola della voce: per "detersivo piatti", in "Detersivo per
+    piatti" quel "per" lega le due parole chieste, non aggiunge una variante.
+    """
+    tokens = _search_tokens(q)
+    parole = [p for p in _VARIANTI if p not in tokens]
+    inizi = [
+        p for p in _VARIANTI_INIZI
+        if not any(tok.startswith(p) or p.startswith(tok) for tok in tokens)
+    ]
     parts: list[str] = []
-    for tok in tokens:
-        if tok == "caffe":
-            parts.append(r"caff.")
-        else:
-            parts.append(re.escape(tok))
-    return r"(^|[^[:alnum:]_])" + r"[[:space:][:punct:]]+".join(parts) + r"([^[:alnum:]_]|$)"
+    if parole:
+        chieste = "|".join(re.escape(tok) for tok in _parole_chiave(q))
+        dopo = r"(?!\W+(" + chieste + r")\y)" if chieste else ""
+        parts.append(r"(" + "|".join(parole) + r")\y" + dopo)
+    if inizi:
+        parts.append(r"(" + "|".join(inizi) + r")")
+    if not parts:
+        return r"$^"
+    return r"\y(" + "|".join(parts) + r")"
+
+
+def _has_variant(q: str) -> bool:
+    return _variant_regex(q) != r"$^"
+
+
+# Il caffe' in capsule o cialde serve solo a chi ha QUELLA macchina: chi lo
+# vuole lo scrive ("capsule lavazza a modo mio"). Senza, si intende il caffe'
+# macinato o in grani. "compatibil*" toglie anche le capsule di ALTRE marche
+# "compatibili Lavazza", che contengono la parola cercata e costano meno.
+_FORMATI_CAFFE = [
+    r"capsul[[:alnum:]_]*", r"caps", r"ciald[[:alnum:]_]*", r"compatibil[[:alnum:]_]*",
+    r"nespresso", r"a modo mio", r"dolce gusto", r"macchina",
+]
+_LAVASTOVIGLIE = [r"lavastoviglie", r"pastiglie", r"tabs", r"caps", r"capsule"]
+_DERIVATI_UOVA = [
+    r"sode", r"sodo", r"sgusciat[[:alnum:]_]*", r"sorpresa", r"kinder", r"pasqua", r"cioccolat[[:alnum:]_]*",
+    r"lompo", r"salmone", r"storione", r"quagli[ae]", r"maionese", r"insalat[[:alnum:]_]*",
+    r"tramezzin[[:alnum:]_]*", r"biscott[[:alnum:]_]*", r"fettuccine", r"tagliatelle", r"tagliolini",
+    r"pasta", r"lasagn[[:alnum:]_]*", r"gatto", r"gatti", r"cane", r"cani",
+]
 
 
 def _irrelevant_regex(q: str) -> str:
@@ -101,21 +278,61 @@ def _irrelevant_regex(q: str) -> str:
         "insalata": [r"russa", r"capricciosa", r"maionese", r"di riso", r"di pasta", r"gatto", r"gatti", r"cane", r"cani", r"purina", r"gourmet", r"mao", r"pat[eé]", r"bao", r"filettini", r"senior", r"almo", r"nature", r"hydration", r"hfc", r"croccant[[:alnum:]_]*", r"pet[[:alnum:]_]*"],
         "pomodori": [r"gatto", r"gatti", r"cane", r"cani", r"purina", r"gourmet", r"mao", r"pat[eé]", r"bao", r"filettini", r"senior", r"almo", r"nature", r"hydration", r"hfc", r"noodles", r"fusian", r"maggi", r"croccant[[:alnum:]_]*", r"pet[[:alnum:]_]*"],
         "mele": [r"aceto", r"salsa", r"succo", r"nettare", r"omogeneizzat[[:alnum:]_]*", r"confettura", r"composta", r"biscott[[:alnum:]_]*", r"grancereale", r"mirtilli", r"nocciol[[:alnum:]_]*"],
+        # Derivati che la regola generale (testa della voce prima di "con",
+        # "al", "per"...: vedi _head_prefix_regex) non puo' riconoscere,
+        # perche' nel nome la parola cercata sta proprio all'inizio.
+        # Uova: chi scrive "uova" vuole la confezione di uova fresche, non le
+        # uova sode sgusciate (erano le piu' economiche: vincevano sempre),
+        # gli ovetti con sorpresa, le uova di pesce o la pasta all'uovo.
+        "uova": _DERIVATI_UOVA,
+        "uovo": _DERIVATI_UOVA,
+        # Nutella: il barattolo, non i prodotti che ne portano il nome.
+        "nutella": [
+            r"biscuits", r"ready", r"go", r"cookies", r"croissant", r"gelato", r"donut",
+            r"crepe[[:alnum:]_]*", r"pain", r"muffin", r"plant based", r"snack",
+            # le monoporzioni da 15 g ("Nutella 6 x 15 g") costano meno del
+            # barattolo piu' piccolo e vincerebbero sempre
+            r"x 15 g",
+        ],
+        # "detersivo piatti" e' il detersivo a mano: le pastiglie per
+        # lavastoviglie si chiamano spesso "... Detersivo Piatti ...".
+        "piatti": _LAVASTOVIGLIE,
+        "banane": [r"essiccat[[:alnum:]_]*", r"disidratat[[:alnum:]_]*", r"chips", r"succo", r"nettare", r"omogeneizzat[[:alnum:]_]*", r"yogurt", r"frullato"],
+        # Marche di caffe': senza la parola "caffe" nella voce ("lavazza
+        # qualita rossa") valgono comunque i formati qui sotto.
+        **{marca: _FORMATI_CAFFE for marca in ("lavazza", "kimbo", "illy", "borbone", "vergnano", "segafredo")},
     }
+    # riso gia' cotto o risotto pronto con il suo condimento, non il riso
+    exclusions["riso"] = exclusions["riso"] + [r"cotto", r"pronto", r"tartufo", r"funghi", r"zafferano"]
+    exclusions["caffe"] = exclusions["caffe"] + _FORMATI_CAFFE + [r"caramell[[:alnum:]_]*"]
+    exclusions["tonno"] = exclusions["tonno"] + [
+        # piatti pronti e condimenti a base di tonno, non la scatoletta
+        r"per pasta", r"sugo", r"sughi", r"ragu", r"condimento", r"insalatissim[[:alnum:]_]*",
+        r"insalat[[:alnum:]_]*", r"tramezzin[[:alnum:]_]*", r"pizza",
+    ]
     # Le esclusioni valgono anche con piu' parole ("tonno rio mare" non deve
     # diventare il pate' di tonno), tranne quelle che l'utente ha scritto lui
     # stesso ("tonno pate'", "pasta sfoglia", "caffe latte").
     frase = " ".join(tokens)
+
+    def richiesta(escl: str) -> bool:
+        py = escl.replace("[[:alnum:]_]", r"\w")
+        try:
+            return re.search(r"(^|\W)(" + py + r")(\W|$)", frase) is not None
+        except re.error:
+            return False
+
     parts: list[str] = []
     for tok in tokens:
         for escl in exclusions.get(tok, []):
-            py = escl.replace("[[:alnum:]_]", r"\w")
-            try:
-                richiesta = re.search(r"(^|\W)(" + py + r")(\W|$)", frase) is not None
-            except re.error:
-                richiesta = False
-            if not richiesta and escl not in parts:
+            if not richiesta(escl) and escl not in parts:
                 parts.append(escl)
+    # Esclusioni che descrivono lo STESSO tipo di prodotto con piu' parole
+    # ("Uova Sode Sgusciate", "Capsule Compatibili Nespresso 10 Caps"): se
+    # l'utente ne ha scritta una vuole quel tipo, e cadono tutte insieme.
+    for famiglia in (_FORMATI_CAFFE, _DERIVATI_UOVA, _LAVASTOVIGLIE):
+        if any(richiesta(escl) for escl in famiglia):
+            parts = [escl for escl in parts if escl not in famiglia]
     if not parts:
         return r"$^"
     return r"(^|[^[:alnum:]_])(" + "|".join(parts) + r")([^[:alnum:]_]|$)"
@@ -330,8 +547,54 @@ _PREFILTER_SQL = (
     ' COLLATE "C")'
 )
 
-# Query SQL: per ogni negozio, il prodotto piu' economico che matcha il testo.
-# DISTINCT ON (s.id) + ORDER BY s.id, price ASC = 1 riga/negozio = il piu' barato.
+# Lettere accentate che si incontrano nei nomi dei prodotti, e la lettera
+# semplice che le sostituisce nel confronto (vedi _norm_sql). Solo minuscole:
+# si applica dopo lower(). Corta apposta: translate() costa in proporzione a
+# questa lista (misurato il 2026-12-05: con 52 lettere, su tutti i prodotti,
+# 1,2 s invece di 0,15). Per questo NON sta nel prefiltro qui sopra, che e'
+# l'unica espressione calcolata su tutto il catalogo: li' gli accenti restano
+# e a tenerne conto e' la parola cercata (vedi _prefilter_like).
+_ACCENTATE = "éèàùìüäòáóúêëí"      # quelle presenti nel catalogo, dalla piu' frequente
+_SENZA_ACCENTO = "eeauiuaoaoueei"
+
+
+def _norm_sql(espressione: str) -> str:
+    """Il testo su cui si confrontano le parole: minuscolo e senza accenti.
+
+    Le parole della voce arrivano senza accenti (_search_tokens). Finche' il
+    nome li teneva, "caffe lavazza" non trovava "Lavazza Caffè Macinato" e
+    "lavazza qualita rossa" non trovava "Qualità Rossa": la voce risultava
+    "non trovata" con decine di prodotti a scaffale (visto il 2026-12-05).
+    "extra vergine" diventa "extravergine", come in _search_tokens.
+    """
+    return (
+        f"regexp_replace(translate(lower({espressione}), '{_ACCENTATE}', '{_SENZA_ACCENTO}'), "
+        "'extra[ -]vergine', 'extravergine', 'g')"
+    )
+
+# Query SQL: per ogni negozio, il prodotto che E' la voce chiesta; tra quelli,
+# il piu' economico. DISTINCT ON (s.id) + ORDER BY s.id, classe, match_rank,
+# prezzo = 1 riga per negozio.
+#
+# CHE COSA VUOL DIRE "E' LA VOCE". Prima vinceva il piu' economico tra tutti i
+# prodotti che contenevano le parole, che spesso e' un DERIVATO: "uova" dava
+# le uova sode sgusciate, "olio extravergine" le tigelle con olio
+# extravergine, "nutella" i Nutella Biscuits (visto il 2026-12-05 a Crema).
+# Ora ogni candidato ha una `classe`:
+#   0 = derivato: la testa della voce (_testa) compare nel nome solo dopo un
+#       marcatore di ingrediente o scopo ("Tigelle CON olio", "Biscotti AL
+#       latte", "Zero zucchero"). Si mostra solo se tra i candidati non c'e'
+#       nient'altro: meglio "in questo negozio non c'e'" di un prodotto
+#       sbagliato nel carrello;
+#   1 = variante non chiesta ("senza lattosio", "zero", "decaffeinato", "per
+#       pasta"): si prende solo se nel negozio non c'e' il prodotto liscio;
+#   2 = il prodotto.
+# Dentro la classe resta match_rank (10 = il nome e' solo la voce piu' la
+# quantita': "Nutella 750 g"; 9 = il nome comincia con la voce; 8 = la voce e'
+# nel nome; 7 = nella marca; 6 = le parole ci sono tutte, sparse) e poi il
+# prezzo. In piu' le esclusioni per parola di _irrelevant_regex, per i
+# derivati che nessuna regola generale riconosce ("Uova sode").
+# Tutti i confronti si fanno sul testo senza accenti (_norm_sql).
 #
 # PERCHE' E' SCRITTA COSI'. Una lista di 10 voci impiegava da 24 a 40 secondi
 # (misurato il 2026-11-28, Pantigliate MI, raggio 10 km); ora circa 2. Il
@@ -416,32 +679,42 @@ def _quick_item_sql(prefiltro: str, solo_in_zona: bool = False):
     return text(f"""
     WITH candidates AS MATERIALIZED (
         SELECT p.*,
+               -- 0 derivato, 1 variante non chiesta, 2 il prodotto (vedi sopra).
+               -- substring() rende cio' che sta prima della testa della voce:
+               -- NULL se la testa non e' nel nome, e allora non e' un derivato.
                CASE
-                   WHEN lower(p.name) = :q_lower THEN 10
-                   WHEN lower(p.name) LIKE :q_start THEN 9
-                   WHEN lower(p.name) ~ :q_word_re THEN 8
-                   WHEN lower(COALESCE(p.brand, '')) ~ :q_word_re THEN 7
-                   WHEN to_tsvector('simple', lower(p.name || ' ' || COALESCE(p.brand, '')))
-                        @@ plainto_tsquery('simple', :q_tsquery) THEN 6
-                   ELSE 1
+                   WHEN :has_head AND substring(p.nome_n from :head_prefix_re) ~ :marker_re THEN 0
+                   WHEN :has_variant AND p.nome_n ~ :variant_re THEN 1
+                   ELSE 2
+               END AS classe,
+               CASE
+                   WHEN p.nome_n ~ :q_pure_re THEN 10
+                   WHEN p.nome_n ~ :q_start_re THEN 9
+                   WHEN p.nome_n ~ :q_word_re THEN 8
+                   WHEN p.marca_n ~ :q_word_re THEN 7
+                   ELSE 6
                END AS match_rank
         FROM (
             -- Prefiltro (punto 1 del commento sopra). OFFSET 0 lo tiene
-            -- separato dal resto: prima si scarta, poi si calcola.
-            SELECT pp.*
+            -- separato dal resto: prima si scarta, poi si calcola. Nome e
+            -- marca ripuliti (_norm_sql) si calcolano qui una volta sola,
+            -- e solo per le righe che hanno passato il prefiltro.
+            SELECT pp.*,
+                   {_norm_sql("pp.name")} AS nome_n,
+                   {_norm_sql("COALESCE(pp.brand, '')")} AS marca_n
             FROM products pp
             WHERE {prefiltro}
             OFFSET 0
         ) p
         WHERE (
-              lower(p.name) ~ :q_word_re
-              OR lower(COALESCE(p.brand, '')) ~ :q_word_re
-              OR to_tsvector('simple', lower(p.name || ' ' || COALESCE(p.brand, '')))
+              p.nome_n ~ :q_word_re
+              OR p.marca_n ~ :q_word_re
+              OR to_tsvector('simple', p.nome_n || ' ' || p.marca_n)
                     @@ plainto_tsquery('simple', :q_tsquery)
             )
-          AND NOT (:has_irrelevant AND lower(p.name || ' ' || COALESCE(p.brand, '')) ~ :irrelevant_re)
-          AND NOT (:has_required AND lower(p.name || ' ' || COALESCE(p.brand, '')) !~ :required_re){in_zona}
-        ORDER BY match_rank DESC, similarity(p.name, :q) DESC, p.updated_at DESC NULLS LAST, p.id
+          AND NOT (:has_irrelevant AND (p.nome_n || ' ' || p.marca_n) ~ :irrelevant_re)
+          AND NOT (:has_required AND (p.nome_n || ' ' || p.marca_n) !~ :required_re){in_zona}
+        ORDER BY classe DESC, match_rank DESC, similarity(p.name, :q) DESC, p.updated_at DESC NULLS LAST, p.id
         LIMIT 80
     )
     SELECT DISTINCT ON (s.id)
@@ -489,10 +762,15 @@ def _quick_item_sql(prefiltro: str, solo_in_zona: bool = False):
       -- della sessione Postgres, UTC su Supabase).
       AND {_PROMO_NON_SCADUTA_SQL}
       AND {_ZONA_SQL}
+      -- Un derivato (classe 0) entra solo se tra i candidati non c'e' altro.
+      AND (p.classe > 0 OR NOT EXISTS (SELECT 1 FROM candidates altri WHERE altri.classe > 0))
+    -- Prima la classe e la pertinenza, poi il prezzo: il piu' economico si
+    -- sceglie solo tra i prodotti che sono davvero la voce chiesta.
     -- Con strategia "availability" (:prefer_stock) il prodotto in stock vince a
     -- parità di pertinenza; altrimenti conta solo prezzo. NULL trattato come
     -- disponibile (nessuna info negativa).
     ORDER BY s.id,
+             p.classe DESC,
              p.match_rank DESC,
              (CASE WHEN :prefer_stock THEN COALESCE(pr.in_stock, TRUE) ELSE TRUE END) DESC,
              pr.price ASC,
@@ -566,26 +844,48 @@ _QUICK_ITEM_BY_ID_SQL = text(f"""
 """)
 
 
+# Parole che nel nome possono essere scritte in un altro modo: il prefiltro
+# ne cerca un pezzo che c'e' di sicuro ("extra vergine", "Müller").
+_AGHI_SPECIALI = {"extravergine": "vergine", "muller": "ller"}
+# Parole corte con l'accento sull'ultima lettera (tè, ragù, purè...): per
+# quelle piu' lunghe la regola e' generale, vedi _prefilter_like.
+_ACCENTO_FINALE = frozenset({"te", "ragu", "pure", "piu", "menu", "rose", "pate", "sake"})
+
+
 def _prefilter_like(q: str) -> str:
     """Schema LIKE del prefiltro dei candidati (_QUICK_ITEM_SQL, punto 1).
 
     I tre modi in cui un prodotto entra tra i candidati (frase nel nome,
-    frase nella marca, tutte le parole nel full-text di nome + marca) chiedono
-    tutti che ogni parola cercata compaia nel nome o nella marca. Basta quindi
-    pretenderne una: la piu' lunga, che scarta di piu'.
+    frase nella marca, tutte le parole chiave nel full-text di nome + marca)
+    chiedono tutti che ogni parola chiave (_parole_chiave) compaia nel nome o
+    nella marca. Basta quindi pretenderne una: la piu' lunga, che scarta di
+    piu'.
 
     Si usano solo le parole fatte di sole lettere: per quelle il full-text
     'simple' tiene la parola cosi' com'e', mentre di una sigla con cifre
-    ("7up", "500g") non si puo' dire lo stesso senza provarlo. "caffe" diventa
-    "caff" perche' _word_regex la cerca come "caff." (caffè, caffe').
+    ("7up", "500g") non si puo' dire lo stesso senza provarlo.
+
+    Il resto della query confronta senza accenti (_norm_sql), il prefiltro no
+    (costerebbe troppo: vedi _ACCENTATE). In italiano l'accento scritto cade
+    sull'ultima lettera (caffè, qualità, ragù): alla parola si toglie quindi
+    la vocale finale, e "qualit" trova sia "qualita" sia "qualità". Per le
+    parole corte si fa solo se sono note (_ACCENTO_FINALE): "pane" senza la
+    "e" lascerebbe passare mezzo catalogo. Limite noto: un accento IN MEZZO
+    alla parola scelta ("crepes" per "Crêpes") non si trova, come prima.
+    "tè" diventa "t" e lascia passare quasi tutto: la voce e' lenta (qualche
+    secondo, una volta ogni _CACHE_TTL_S) ma trova il tè, che prima non
+    trovava.
     Senza una parola adatta il prefiltro lascia passare tutto ("%"): la query
     torna lenta come prima, ma il risultato e' lo stesso.
     """
-    parole = [tok for tok in _search_tokens(q) if tok.isalpha()]
+    parole = [tok for tok in _parole_chiave(q) if tok.isalpha()]
     if not parole:
         return "%"
     ago = max(parole, key=len)
-    return f"%{'caff' if ago == 'caffe' else ago}%"
+    ago = _AGHI_SPECIALI.get(ago, ago)
+    if ago[-1] in "aeiou" and (len(ago) >= 5 or ago in _ACCENTO_FINALE):
+        ago = ago[:-1]
+    return f"%{ago}%"
 
 
 # ── Letture veloci: cache per voce, corsie di lettura ───────────────────────
@@ -795,14 +1095,21 @@ def _parametri_testo(ql: str) -> dict:
     """
     return {
         "q": ql,
-        "q_tsquery": " ".join(_search_tokens(ql)) or ql,
+        "q_tsquery": " ".join(_parole_chiave(ql)) or ql,
         "q_word_re": _word_regex(ql),
+        "q_start_re": _start_regex(ql),
+        "q_pure_re": _pure_regex(ql),
         "q_like": _prefilter_like(ql),
         "irrelevant_re": _irrelevant_regex(ql),
         "has_irrelevant": _has_irrelevant_terms(ql),
         "required_re": _required_regex(ql),
         "has_required": _has_required_terms(ql),
-        "q_lower": ql, "q_start": f"{ql} %",
+        # Classe del candidato: derivato / variante / il prodotto.
+        "head_prefix_re": _head_prefix_regex(ql),
+        "has_head": _has_head(ql),
+        "marker_re": _marker_regex(ql),
+        "variant_re": _variant_regex(ql),
+        "has_variant": _has_variant(ql),
     }
 
 

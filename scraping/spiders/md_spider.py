@@ -334,5 +334,5 @@ class MdSpider:
         log.info("=== MD: %d prezzi upsert ===", total)
         return total
 
-    async def run(self) -> None:
-        await self.scrape_prices()
+    async def run(self) -> int:
+        return await self.scrape_prices()

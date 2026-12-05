@@ -872,8 +872,8 @@ def test_le_query_ricevono_tutti_e_soli_i_loro_parametri(monkeypatch):
     assert _bind(per_id) == set(parametri_id)
     assert _bind(per_testo) == set(parametri_testo)
     assert parametri_id["pid"] == PID
-    assert parametri_testo["q"] == parametri_testo["q_lower"] == "caffè macinato"
-    assert parametri_testo["q_like"] == "%macinato%"
+    assert parametri_testo["q"] == "caffè macinato" and parametri_testo["q_tsquery"] == "caffe macinato"
+    assert parametri_testo["q_like"] == "%macinat%"
     assert parametri_testo["radius_m"] == 5000.0 and parametri_testo["prefer_stock"] is False
 
 
@@ -899,11 +899,15 @@ def test_il_prefiltro_dei_candidati_viene_prima_delle_condizioni_costose():
     sql = " ".join(lists._QUICK_ITEM_SQL.text.split())
     prefiltro = sql.index("LIKE :q_like")
     recinto = sql.index("OFFSET 0 ) p WHERE (")
-    espressioni_regolari = sql.index("lower(p.name) ~ :q_word_re OR")
+    espressioni_regolari = sql.index("p.nome_n ~ :q_word_re OR")
     full_text = sql.index("@@ plainto_tsquery('simple', :q_tsquery) ) AND NOT")
     assert prefiltro < recinto < espressioni_regolari < full_text
     assert sql.count("LIKE :q_like") == 1
     assert 'COLLATE "C"' in lists._PREFILTER_SQL and lists._PREFILTER_SQL in lists._QUICK_ITEM_SQL.text
+    # Nome e marca senza accenti si calcolano una volta sola, dentro il recinto
+    # del prefiltro: solo per le righe che lo hanno passato.
+    assert lists._QUICK_ITEM_SQL.text.count(lists._norm_sql("pp.name")) == 1
+    assert sql.index("AS nome_n") < recinto and "lower(p.name)" not in sql
     # Pareggi risolti sempre allo stesso modo.
     assert "p.updated_at DESC NULLS LAST, p.id LIMIT 80" in sql
     assert sql.rstrip().endswith("pr.price ASC, p.id, pr.id")
@@ -913,14 +917,26 @@ def test_il_prefiltro_dei_candidati_viene_prima_delle_condizioni_costose():
 # ── Il prefiltro non deve mai scartare un prodotto che la ricerca accetta ───
 
 @pytest.mark.parametrize("testo,atteso", [
-    ("latte", "%latte%"),
-    ("Latte", "%latte%"),
-    ("pasta barilla", "%barilla%"),        # la parola piu' lunga
-    ("caffè", "%caff%"),                   # _word_regex cerca "caff."
+    # Senza la vocale finale: li' puo' cadere un accento (vedi _prefilter_like).
+    ("latte", "%latt%"),
+    ("Latte", "%latt%"),
+    ("pasta barilla", "%barill%"),         # la parola piu' lunga
+    ("caffè", "%caff%"),                   # trova caffe, caffe' e caffè
     ("caffe", "%caff%"),
-    ("caffè macinato", "%macinato%"),
-    ("passata di pomodoro", "%pomodoro%"),
-    ("tè", "%te%"),
+    ("caffè macinato", "%macinat%"),
+    ("passata di pomodoro", "%pomodor%"),
+    ("lavazza qualita rossa", "%lavazz%"),
+    ("qualita oro", "%qualit%"),           # "Qualità"
+    ("tè", "%t%"),                         # corta ma con l'accento: lenta, ma trova il tè
+    ("ragu", "%rag%"),
+    ("pane", "%pane%"),                    # corta e senza accento: resta intera
+    ("riso scotti", "%scott%"),
+    ("yogurt", "%yogurt%"),                # finisce per consonante
+    ("muller", "%ller%"),                  # "Müller"
+    ("olio extravergine", "%vergin%"),     # "extra vergine" e "extravergine"
+    ("uova le naturelle", "%naturell%"),   # "le" non e' una parola chiave
+    ("pasta alla norma", "%past%"),        # "alla" non e' richiesta: non puo' fare da ago
+    ("con le", "%con%"),                   # solo parole vuote: si usano quelle
     ("olio 1l", "%olio%"),                 # le sigle con cifre non si usano
     ("7up", "%"),
     ("500 g", "%"),
@@ -965,10 +981,16 @@ def _accettato_dalla_ricerca(testo, nome, marca, minuscolo=str.lower):
     regex = lists._word_regex(testo)
     for posix, python in classi.items():
         regex = regex.replace(posix, python)
-    nel_nome = re.search(regex, minuscolo(nome)) is not None
-    nella_marca = re.search(regex, minuscolo(marca or "")) is not None
-    parole_prodotto = set(re.findall(r"\w+", minuscolo(f"{nome} {marca or ''}")))
-    nel_full_text = bool(lists._search_tokens(testo)) and set(lists._search_tokens(testo)) <= parole_prodotto
+
+    def pulito(valore):
+        # _norm_sql: il lower() del database, poi via gli accenti
+        return minuscolo(valore).translate(str.maketrans(lists._ACCENTATE, lists._SENZA_ACCENTO))
+
+    nel_nome = re.search(regex, pulito(nome)) is not None
+    nella_marca = re.search(regex, pulito(marca or "")) is not None
+    parole_prodotto = set(re.findall(r"\w+", pulito(f"{nome} {marca or ''}")))
+    chiave = lists._parole_chiave(testo)
+    nel_full_text = bool(chiave) and set(chiave) <= parole_prodotto
     return nel_nome or nella_marca or nel_full_text
 
 
@@ -992,6 +1014,7 @@ PRODOTTI = [
 RICERCHE = [
     "latte", "caffè", "caffe macinato", "pasta barilla", "barilla", "tè", "olio", "coca cola",
     "istanbul", "kappa", "acqua kappa", "riso scotti", "passata di pomodoro", "mutti", "7up", "lavazza oro",
+    "caffe lavazza", "lavazza qualita oro", "qualita oro", "te verde",
 ]
 
 
@@ -1008,6 +1031,9 @@ def test_il_prefiltro_non_scarta_cio_che_la_ricerca_accetta(database):
     assert len(accettati) >= 15  # la prova non e' vuota
     # I due caratteri speciali sono davvero in gioco.
     assert ("kappa", "Acqua Kappa frizzante") in accettati
+    # Gli accenti non contano: la voce arriva senza, il nome li ha.
+    assert ("caffe lavazza", "CAFFÈ MACINATO QUALITÀ ORO") in accettati
+    assert ("qualita oro", "CAFFÈ MACINATO QUALITÀ ORO") in accettati
     assert (("istanbul", "İstanbul kebab") in accettati) == (database == "libc")
     # E il prefiltro scarta davvero qualcosa.
     assert "latte" not in _minuscolo_prefiltro("Spaghetti n.5 Barilla")
@@ -1054,7 +1080,7 @@ def test_con_la_copia_del_catalogo_la_query_legge_solo_quegli_id(monkeypatch):
     per_voce = {p["q"]: (st, p) for st, p in sessioni.parametri}
     st, p = per_voce["latte"]
     assert st is lists._QUICK_ITEM_IDS_SQL and _bind(st) == set(p)
-    assert p["q_ids"] == [TESTI[0][0], TESTI[1][0]] and p["q_like"] == "%latte%"
+    assert p["q_ids"] == [TESTI[0][0], TESTI[1][0]] and p["q_like"] == "%latt%"
     assert per_voce["caffe"][1]["q_ids"] == [TESTI[2][0]]   # "caff", come _word_regex
     assert per_voce["pane"][1]["q_ids"] == []               # nessun prodotto: nessun candidato
     # Stessa risposta del percorso con il LIKE (le righe le decide il database).

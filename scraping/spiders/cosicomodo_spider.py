@@ -489,5 +489,5 @@ class CosiComodoSpider:
         log.info("=== CosìComodo: %d prezzi totali ===", total)
         return total
 
-    async def run(self) -> None:
-        await self.scrape_prices()
+    async def run(self) -> int:
+        return await self.scrape_prices()

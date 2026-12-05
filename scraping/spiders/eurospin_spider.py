@@ -1,11 +1,17 @@
 """
-Eurospin price scraper — www.eurospin.it
+Eurospin price scraper — www.eurospin.com
 
 Flusso prezzi:
-  1. GET /promozioni/ e /ribassati/
-     Risposta: HTML statico con card a.sn_promo_grid_item
-  2. Estrae prodotti: nome, brand, prezzo promo, prezzo originale, €/unità, immagine
-  3. Usa l'ID interno dall'URL immagine come pseudo-barcode (eurospin_XXXXXXX)
+  1. GET /it-it/prodotti/?by_typeOffer=offerta&by_typeOffer=family&…&page=N
+     Risposta: HTML reso lato server, 12 card li.product-card per pagina;
+     il numero di pagine e' in data-ssr-total-pages del contenitore.
+     (Fino a ottobre 2026 le offerte stavano su www.eurospin.it/promozioni/ e
+     /ribassati/: ora quelle pagine rispondono 301 verso il volantino del
+     nuovo sito, che non contiene prezzi.)
+  2. Estrae prodotti: nome, brand, prezzo, prezzo pieno, €/unità, scadenza
+     dell'offerta, immagine
+  3. Usa il codice articolo (ultimo blocco di data-identifier, lo stesso
+     "COD" del feed volantino) come pseudo-barcode (eurospin_XXXXXXXX)
   4. Upsert prodotto nel DB
   5. Inserisce un prezzo per ciascun negozio Eurospin attivo nel DB
      (Eurospin ha prezzi nazionali uniformi)
@@ -21,7 +27,7 @@ import json
 import logging
 import os
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 
 import asyncpg
@@ -33,10 +39,13 @@ from ..aliases import resolve_existing
 log = logging.getLogger("eurospin")
 
 BASE_URL = "https://www.eurospin.it"
-PROMO_PAGES = [
-    f"{BASE_URL}/promozioni/",
-    f"{BASE_URL}/ribassati/",
-]
+# Elenco prodotti del nuovo sito, filtrato sulle sole offerte: e' il link
+# "Le nostre offerte" del menu. robots.txt lo consente (Allow: /).
+LISTING_URL = "https://www.eurospin.com/it-it/prodotti/"
+OFFER_TYPES = ("offerta", "family", "limitati", "ribassati")
+# Tetto di sicurezza: oggi le pagine sono 26; se il sito dichiarasse un totale
+# assurdo non vogliamo martellarlo per ore.
+MAX_PAGES = int(os.getenv("EUROSPIN_MAX_PAGES", "80"))
 STORES_URL = f"{BASE_URL}/punti-vendita/"
 CHAIN_SLUG = "eurospin"
 SOURCE = "eurospin_web"
@@ -60,9 +69,14 @@ HEADERS = {
     "Accept-Language": "it-IT,it;q=0.9",
 }
 
-# Regex per estrarre l'ID interno dall'URL immagine
-# es. "https://www.eurospin.it/wp-content/uploads/smt/10334001.jpg" → "10334001"
-_IMG_ID_RE = re.compile(r"/smt/(\d+)\.(?:jpg|png|webp)", re.I)
+# Codice articolo: ultimo blocco di data-identifier
+# es. "EUS-COD-10280001-18658301" → "18658301"
+_IDENTIFIER_RE = re.compile(r"^EUS-COD-\d+-(\d+)$")
+# Ripiego: lo stesso codice chiude l'URL della scheda prodotto
+# es. ".../lenticchia-di-altamura-igp-amo-essere-eccellente-400g-18658301/"
+_HREF_CODE_RE = re.compile(r"-(\d{5,})/?$")
+# Scadenza dell'offerta sulla card: "Fino al 09/12/2026"
+_DATE_RE = re.compile(r"(\d{2})/(\d{2})/(\d{4})")
 
 # Regex per trovare il prezzo numerico (es. "1,00 €" → "1.00")
 _PRICE_RE = re.compile(r"([\d]+[.,][\d]+)")
@@ -87,9 +101,13 @@ def _effective_price(product: dict, promo: dict | None) -> dict:
         "price", "original_price", "promo_label", "price_per_unit",
     )}
     state["in_stock"] = product.get("in_stock", True)
-    state["promo_expires"] = None
+    # La scadenza letta dalla card vince su quella ereditata: altrimenti la
+    # riga corrente (che e' anche sorgente di promo) la terrebbe ferma alla
+    # vecchia data quando il sito proroga l'offerta.
+    state["promo_expires"] = product.get("promo_expires")
     if promo:
-        state["promo_expires"] = promo["promo_expires"]
+        if state["promo_expires"] is None:
+            state["promo_expires"] = promo["promo_expires"]
         for key in ("original_price", "promo_label"):
             if state[key] is None:
                 state[key] = promo[key]
@@ -123,7 +141,12 @@ class EurospinSpider:
         await self._throttle()
         for attempt in range(3):
             try:
-                r = await self.client.get(url, headers=HEADERS, timeout=30)
+                # follow_redirects: httpx non segue i 301 da solo, e a ottobre
+                # 2026 il sito si e' spostato su un altro dominio; senza, ogni
+                # redirect diventava "pagina non disponibile" e 0 prodotti.
+                r = await self.client.get(
+                    url, headers=HEADERS, timeout=30, follow_redirects=True
+                )
                 if r.status_code == 200:
                     return r.text
                 log.warning("HTTP %s %s tentativo %d", r.status_code, url, attempt + 1)
@@ -319,82 +342,107 @@ class EurospinSpider:
             return None
 
     @staticmethod
-    def _parse_unit_price(text: str) -> float | None:
-        """
-        Estrae il prezzo/unità dal testo '.i_price_info'.
-        Esempio: '150 g - 6,67 €/kg' → 6.67
-        """
-        if not text:
+    def _parse_date(text: str) -> date | None:
+        """Estrae la data da testo come 'Fino al 09/12/2026'."""
+        m = _DATE_RE.search(text or "")
+        if not m:
             return None
-        # Cerca il secondo numero (dopo il trattino)
-        nums = _PRICE_RE.findall(text)
-        if len(nums) >= 2:
-            try:
-                return float(nums[1].replace(",", "."))
-            except ValueError:
-                pass
-        return None
+        try:
+            return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _page_url(page: int) -> str:
+        """URL della pagina N dell'elenco offerte (la 1 e' senza 'page')."""
+        params = [f"by_typeOffer={t}" for t in OFFER_TYPES]
+        if page > 1:
+            params.insert(0, f"page={page}")
+        return f"{LISTING_URL}?{'&'.join(params)}"
+
+    @staticmethod
+    def _total_pages(html: str) -> int:
+        """Numero di pagine dichiarato dal contenitore dell'elenco (min. 1)."""
+        soup = BeautifulSoup(html, "html.parser")
+        root = soup.select_one('[data-component="product-listing"]')
+        try:
+            return max(1, int(root.get("data-ssr-total-pages"))) if root else 1
+        except (TypeError, ValueError):
+            return 1
 
     def _parse_products(self, html: str) -> list[dict]:
-        """Estrae tutti i prodotti dalla pagina promozioni/ribassati."""
+        """Estrae tutti i prodotti da una pagina dell'elenco offerte."""
         soup = BeautifulSoup(html, "html.parser")
-        items = soup.select("a.sn_promo_grid_item")
         products = []
 
-        for item in items:
+        for item in soup.select("li.product-card"):
+            # La pagina contiene anche una card vuota dentro <template>, usata
+            # dal JavaScript del sito per le pagine successive: non e' un prodotto.
+            if item.find_parent("template"):
+                continue
+
+            def text(selector: str) -> str:
+                el = item.select_one(selector)
+                return el.get_text(" ", strip=True) if el else ""
+
             # Nome
-            name_el = item.select_one(".i_title")
-            name = name_el.get_text(strip=True) if name_el else None
+            name = text(".product-card__title")
             if not name:
                 continue
 
+            # Codice articolo
+            link_el = item.select_one("a.product-card__media-link")
+            href = (link_el.get("href") or "") if link_el else ""
+            m = _IDENTIFIER_RE.match((item.get("data-identifier") or "").strip())
+            if not m:
+                m = _HREF_CODE_RE.search(href)
+            if not m:
+                continue  # senza codice non possiamo identificare il prodotto
+            internal_id = m.group(1)
+
             # Brand
-            brand_el = item.select_one(".i_brand")
-            brand = brand_el.get_text(strip=True) if brand_el else None
+            brand = text(".product-card__brand") or None
 
-            # Immagine e ID interno
-            img_el = item.select_one("img")
-            image_url = img_el.get("src") if img_el else None
-            internal_id = None
-            if image_url:
-                m = _IMG_ID_RE.search(image_url)
-                if m:
-                    internal_id = m.group(1)
+            # Immagine
+            img_el = item.select_one("img.product-card__img")
+            image_url = (img_el.get("src") or "").strip() if img_el else ""
+            if not image_url.startswith("http"):
+                image_url = None
 
-            if not internal_id:
-                continue  # senza ID non possiamo identificare il prodotto
-
-            # Prezzo: il tag .i_price contiene un text node (prezzo orig)
-            # e uno <span> (prezzo promo)
-            price_el = item.select_one(".i_price")
-            promo_price = None
-            orig_price = None
-            if price_el:
-                span = price_el.find("span")
-                if span:
-                    promo_price = self._parse_price(span.get_text())
-                    # Testo grezzo del contenitore (include orig + promo)
-                    full_text = price_el.get_text(" ", strip=True)
-                    promo_text = span.get_text(strip=True)
-                    orig_text = full_text.replace(promo_text, "").strip()
-                    orig_price = self._parse_price(orig_text) if orig_text else None
-                else:
-                    promo_price = self._parse_price(price_el.get_text())
-
+            # Prezzo: nella colonna a destra ci sono il prezzo pieno barrato
+            # (se c'e') e quello corrente; lo stesso prezzo corrente e' ripetuto
+            # nel riquadro "Prezzo Family".
+            promo_price = self._parse_price(
+                text(".product-card__price-stack .product-card__price-current")
+                or text(".product-card__price-current")
+            )
             if not promo_price:
                 continue
-
-            # Prezzo per unità
-            unit_el = item.select_one(".i_price_info")
-            unit_price = self._parse_unit_price(
-                unit_el.get_text(strip=True) if unit_el else ""
+            orig_price = self._parse_price(
+                text(".product-card__price-original")
+                or text(".product-card__price-full")
             )
+            if orig_price is not None and orig_price <= promo_price:
+                orig_price = None
 
-            # Etichetta promo: se c'è un prezzo originale, il prodotto è in offerta
+            # Prezzo per unità: "4,23€/Kg" oppure "1,20€/Lt"
+            unit_price = None
+            for unit_el in item.select('[class*="product-card__meta-price-to-"]'):
+                unit_price = self._parse_price(unit_el.get_text(strip=True))
+                if unit_price:
+                    break
+
+            # Etichetta promo: lo sconto se c'e' un prezzo pieno; le offerte
+            # "Family" valgono solo con la carta, come nei volantini.
+            offer_type = (item.get("data-promotion-type") or "").strip().lower()
             promo_label = None
-            if orig_price and orig_price > promo_price:
+            if orig_price:
                 pct = round((orig_price - promo_price) / orig_price * 100)
                 promo_label = f"Offerta -{pct}%"
+            elif offer_type == "family":
+                promo_label = "Offerta"
+            if promo_label and offer_type == "family":
+                promo_label += " (con carta)"
 
             products.append(
                 {
@@ -407,6 +455,10 @@ class EurospinSpider:
                     "original_price": orig_price,
                     "price_per_unit": unit_price,
                     "promo_label": promo_label,
+                    "promo_expires": self._parse_date(
+                        text(".product-card__badge-date-value")
+                    ),
+                    "offer_type": offer_type or None,
                 }
             )
 
@@ -567,13 +619,15 @@ class EurospinSpider:
     # Main run
     # ------------------------------------------------------------------
 
-    async def run(self) -> None:
+    async def run(self) -> int:
+        """Scarica le offerte e le scrive. Ritorna i prodotti con prezzo scritto:
+        0 significa run fallito (il runner lo trasforma in errore)."""
         store_ids = await self._get_store_ids()
         if not store_ids and not self.dry_run:
             log.warning(
                 "Nessun negozio Eurospin nel DB — esegui prima con --discover-only"
             )
-            return
+            return 0
 
         log.info(
             "Negozi Eurospin attivi: %d | dry_run=%s",
@@ -581,23 +635,46 @@ class EurospinSpider:
             self.dry_run,
         )
 
-        total_products = 0
-        for url in PROMO_PAGES:
+        # Lo stesso prodotto puo' ricomparire su piu' pagine: una riga sola.
+        by_barcode: dict[str, dict] = {}
+        failed_pages: list[int] = []
+        total_pages = 1
+        page = 1
+        while page <= total_pages:
+            url = self._page_url(page)
             log.info("Scarico %s", url)
             html = await self._get(url)
             if not html:
                 log.warning("Pagina non disponibile: %s", url)
-                continue
+                failed_pages.append(page)
+            else:
+                products = self._parse_products(html)
+                log.info("  Pagina %d: prodotti trovati: %d", page, len(products))
+                if page == 1:
+                    total_pages = min(self._total_pages(html), MAX_PAGES)
+                    log.info("  Pagine dichiarate dal sito: %d", total_pages)
+                    if not products:
+                        log.error(
+                            "Nessuna card prodotto nella prima pagina: "
+                            "la struttura del sito e' cambiata?"
+                        )
+                for p in products:
+                    by_barcode.setdefault(p["barcode"], p)
+            page += 1
 
-            products = self._parse_products(html)
-            log.info("  Prodotti trovati: %d", len(products))
+        if failed_pages:
+            log.warning(
+                "Pagine non scaricate: %d su %d (%s)",
+                len(failed_pages), total_pages, failed_pages,
+            )
 
-            for p in products:
-                ok = await self._upsert_product_prices(
-                    p, store_ids if store_ids else ["00000000-0000-0000-0000-000000000000"]
-                )
-                if ok:
-                    total_products += 1
+        total_products = 0
+        for p in by_barcode.values():
+            ok = await self._upsert_product_prices(
+                p, store_ids if store_ids else ["00000000-0000-0000-0000-000000000000"]
+            )
+            if ok:
+                total_products += 1
 
         log.info(
             "Eurospin completato — %d prodotti × %d negozi = %d prezzi",
@@ -605,3 +682,4 @@ class EurospinSpider:
             len(store_ids),
             total_products * len(store_ids),
         )
+        return total_products
