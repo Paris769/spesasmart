@@ -18,10 +18,18 @@ source='flyer', promo_label 'Volantino Penny -N%' e promo_expires, come
 scraping/flyers/load.py. Un prodotto presente sia in /offerte sia nel
 volantino produce UNA sola riga corrente (vince il volantino, che ha la
 scadenza; i campi mancanti sono completati dalla versione /offerte).
+
+Dal 23/11/2026 il sito ha rinominato le classi CSS (ws-* -> ecom-ws-*): i
+tile si riconoscono ora da data-test='product-tile' (le classi restano come
+ripiego). Le immagini dei tile sono segnaposto base64 caricati via JS: l'URL
+vero si legge dal payload __NUXT_DATA__ della pagina. Anche i tile di
+/offerte hanno ora le date di validità: valgono come promo_expires e le
+offerte scadute o non ancora attive vengono scartate.
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from datetime import date
@@ -62,6 +70,12 @@ HEADERS = {
 
 _PRICE_RE = re.compile(r"(\d+[,.]\d{2})\s*€")
 _ID_RE = re.compile(r"-(\d+)$")
+# Tile prodotto: l'attributo data-test è stabile, le classi no (prima
+# ws-product-item-base, poi ecom-ws-product-item-base).
+_TILE_SELECTOR = (
+    "[data-test='product-tile'], .ecom-ws-product-item-base, "
+    ".ws-product-item-base"
+)
 _WS_RE = re.compile(r"\s+")
 # Link alla categoria volantino, relativo o assoluto (query/fragment esclusi).
 _FLYER_LINK_RE = re.compile(
@@ -113,6 +127,50 @@ def _parse_validity(item) -> tuple[Optional[date], Optional[date]]:
     if not dates:
         return None, None
     return dates[0], (dates[-1] if len(dates) > 1 else None)
+
+
+def _payload_images(soup: BeautifulSoup) -> dict[str, str]:
+    """
+    {slug prodotto: URL immagine} dal payload __NUXT_DATA__ (array "piatto":
+    ogni valore di un dict è l'indice dell'elemento che lo contiene).
+    Serve perché gli <img> dei tile sono segnaposto base64.
+    """
+    node = soup.select_one("script#__NUXT_DATA__")
+    if not node or not node.string:
+        return {}
+    try:
+        data = json.loads(node.string)
+    except ValueError:
+        return {}
+    if not isinstance(data, list):
+        return {}
+
+    def at(idx: object) -> object:
+        ok = isinstance(idx, int) and not isinstance(idx, bool)
+        return data[idx] if ok and 0 <= idx < len(data) else None
+
+    images: dict[str, str] = {}
+    for entry in data:
+        if not isinstance(entry, dict) or "slug" not in entry or "images" not in entry:
+            continue
+        slug, refs = at(entry["slug"]), at(entry["images"])
+        if not isinstance(slug, str) or not isinstance(refs, list):
+            continue
+        for ref in refs:
+            url = at(ref)
+            if isinstance(url, str) and url.startswith("http"):
+                images.setdefault(slug, url)
+                break
+    return images
+
+
+def _is_active(item: dict, today: date) -> bool:
+    """False se la promo non è ancora iniziata o è già scaduta."""
+    if item.get("valid_from") and item["valid_from"] > today:
+        return False
+    if item.get("valid_to") and item["valid_to"] < today:
+        return False
+    return True
 
 
 class PennySpider:
@@ -200,8 +258,9 @@ class PennySpider:
     @staticmethod
     def _parse_products(html: str) -> list[dict]:
         soup = BeautifulSoup(html, "html.parser")
+        payload_images = _payload_images(soup)
         products = []
-        for item in soup.select("li.ws-product-item-base, .ws-product-item-base"):
+        for item in soup.select(_TILE_SELECTOR):
             link = item.select_one("a[data-test='product-tile-link'][href]")
             href = link.get("href") if link else ""
             product_id = _product_id_from_href(href)
@@ -251,6 +310,10 @@ class PennySpider:
                 if src.startswith("http") and "exclamation_mark" not in src:
                     img_url = src
                     break
+            if not img_url:
+                slug = item.get("data-product-slug") or (
+                    _strip_query(href).rstrip("/").rsplit("/", 1)[-1])
+                img_url = payload_images.get(slug)
 
             valid_from, valid_to = _parse_validity(item)
 
@@ -266,8 +329,8 @@ class PennySpider:
                 "product_url": urljoin(BASE_URL, _strip_query(href)),
                 "source": SOURCE,
                 "promo_expires": None,
-                # solo nei tile volantino; usati per filtrare le promo
-                # non ancora attive o scadute, poi scartati dall'upsert
+                # usati per filtrare le promo non ancora attive o scadute
+                # e per promo_expires, poi scartati dall'upsert
                 "valid_from": valid_from,
                 "valid_to": valid_to,
             })
@@ -314,15 +377,17 @@ class PennySpider:
                     break
                 products = self._parse_products(html)
                 if not products:
+                    if page == 1:
+                        log.warning(
+                            "Volantino %s: pagina scaricata ma nessun tile "
+                            "(markup cambiato?)", url.rsplit("/", 1)[-1])
                     break
                 kept = 0
                 for p in products:
                     if p["barcode"] in seen:
                         continue
-                    if p["valid_from"] and p["valid_from"] > today:
-                        continue  # promo non ancora attiva (volantino futuro)
-                    if p["valid_to"] and p["valid_to"] < today:
-                        continue  # promo scaduta
+                    if not _is_active(p, today):
+                        continue  # volantino futuro o promo scaduta
                     self._flyerize(p)
                     seen.add(p["barcode"])
                     items.append(p)
@@ -453,7 +518,15 @@ class PennySpider:
             return 0
 
         offers_html = await self._get_page(OFFERS_URL)
-        offer_items = self._parse_products(offers_html) if offers_html else []
+        parsed = self._parse_products(offers_html) if offers_html else []
+        if offers_html and not parsed:
+            log.warning("/offerte scaricata ma nessun tile (markup cambiato?)")
+        # Anche i tile di /offerte dichiarano la validità: via le promo
+        # scadute o future, e la data di fine diventa promo_expires.
+        today = date.today()
+        offer_items = [p for p in parsed if _is_active(p, today)]
+        for p in offer_items:
+            p["promo_expires"] = p.get("valid_to")
 
         # Discovery volantino: link /categorie/volantino-<data> su /offerte
         # (già scaricata); fallback sulla home se /offerte non li espone più.

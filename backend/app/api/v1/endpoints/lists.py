@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.freshness import fresh_price_sql
 from app.db.session import engine, get_db
 from app.core.feature_gates import block_personal_features
-from app.core.geo_coverage import unavailable_online_chains
+from app.core.geo_coverage import negozi_offerte_param, unavailable_online_chains
 from app.core.price_origin import (
     _oggi_italia as oggi_italia,
     avviso as avviso_origini,
@@ -501,12 +501,38 @@ _FRESH_PARAMS: dict = {}
 _FRESH_SQL = fresh_price_sql(_FRESH_PARAMS, price_alias="pr", chain_alias="c")
 
 
+def _punto_vendita_nel_raggio_sql(f: str) -> str:
+    """Un negozio in cui si puo' entrare, attivo e nel raggio (alias dato).
+
+    Non gli online e non i negozi "offerte": servono punti vendita veri.
+    """
+    return f"""{f}.is_active = TRUE
+                      AND {f}.external_id NOT LIKE '%-online'
+                      AND {f}.external_id NOT LIKE '%-offerte'
+                      AND ST_DWithin(
+                            {f}.coordinates::geography,
+                            ST_Point(:lng, :lat)::geography,
+                            :radius_m
+                          )"""
+
+
 def _zona_sql(s: str, c: str) -> str:
     """Condizione "questo negozio serve la zona dell'utente", sugli alias dati.
 
-    Negozio online (se la catena consegna in questa regione) oppure negozio
-    entro il raggio. Sta in una funzione perche' ogni query la usa due volte,
-    e le due copie devono restare identiche (vedi _NEGOZI_ZONA_SQL).
+    Negozio online (se la catena consegna in questa regione), negozio entro
+    il raggio, oppure negozio "offerte" nazionale di una catena che nel
+    raggio ha un punto vendita. Sta in una funzione perche' ogni query la usa
+    due volte, e le due copie devono restare identiche (vedi _NEGOZI_ZONA_SQL).
+
+    Il terzo caso: Lidl, Penny e Aldi pubblicano solo le offerte del
+    volantino, e nel database stanno tutte su UN negozio per catena
+    ("lidl-offerte"...: l'elenco e' geo_coverage.NEGOZI_OFFERTE_NAZIONALI),
+    che non e' online e non e' nel raggio di nessuno. Chi aveva un Lidl a un
+    chilometro non ne vedeva mai le offerte nel piano (visto il 2026-12-05 a
+    Crema). Valgono in tutti i punti vendita della catena: entrano se ce n'e'
+    uno nel raggio, e la riga viene poi attribuita a quello piu' vicino
+    (_NEGOZIO_MOSTRATO_SQL). La sottoquery si calcola solo per i negozi
+    dell'elenco (tre righe), e cerca nell'indice spaziale.
     """
     return f"""(
             ({s}.external_id LIKE '%-online' AND NOT ({c}.slug = ANY(string_to_array(:no_online, ','))))
@@ -515,6 +541,13 @@ def _zona_sql(s: str, c: str) -> str:
                  ST_Point(:lng, :lat)::geography,
                  :radius_m
                )
+            OR ({s}.external_id = ANY(string_to_array(:negozi_offerte, ','))
+                AND EXISTS (
+                    SELECT 1
+                    FROM stores vf
+                    WHERE vf.chain_id = {s}.chain_id
+                      AND {_punto_vendita_nel_raggio_sql("vf")}
+                ))
           )"""
 
 
@@ -530,6 +563,45 @@ _NEGOZI_ZONA_SQL = f"""ARRAY(
             WHERE zs.is_active = TRUE
               AND {_zona_sql("zs", "zc")}
         )"""
+
+# Il negozio che si MOSTRA per una riga di prezzo (`n`), dato quello in cui il
+# prezzo e' registrato (`s`). Sono lo stesso negozio, tranne che per le offerte
+# nazionali di una catena (vedi _zona_sql): quelle si attribuiscono al punto
+# vendita della catena piu' vicino nel raggio, perche' e' li' che si va a
+# comprarle. Nome, distanza e servizi della risposta sono i suoi; se quel
+# negozio ha anche prezzi suoi, per ogni voce resta la riga migliore delle due
+# (DISTINCT ON (n.id)). La provenienza resta quella della riga (pr.source,
+# sconto, scadenza): l'etichetta "offerta volantino" la decide price_origin.
+# La sottoquery ha una condizione che non guarda `vicino`: per tutte le altre
+# righe Postgres non la esegue nemmeno (One-Time Filter).
+_NEGOZIO_MOSTRATO_SQL = f"""LEFT JOIN LATERAL (
+        SELECT vicino.id
+        FROM stores vicino
+        WHERE s.external_id = ANY(string_to_array(:negozi_offerte, ','))
+          AND vicino.chain_id = s.chain_id
+          AND {_punto_vendita_nel_raggio_sql("vicino")}
+        ORDER BY ST_Distance(vicino.coordinates::geography, ST_Point(:lng, :lat)::geography),
+                 vicino.id
+        LIMIT 1
+    ) fisico ON TRUE
+    JOIN stores n ON n.id = COALESCE(fisico.id, s.id)"""
+
+# Le colonne del negozio nella risposta: sempre quelle del negozio mostrato.
+_COLONNE_NEGOZIO_SQL = """n.id::text          AS store_id,
+        n.name              AS store_name,
+        c.name              AS chain_name,
+        c.slug              AS chain_slug,
+        c.shop_url          AS shop_url,
+        n.has_delivery      AS has_delivery,
+        n.has_click_collect AS has_click_collect,
+        (n.external_id LIKE '%-online') AS is_online,
+        n.external_id       AS external_id,
+        CASE WHEN n.external_id LIKE '%-online' THEN NULL
+             ELSE ROUND(ST_Distance(
+                    n.coordinates::geography,
+                    ST_Point(:lng, :lat)::geography
+                  )::numeric / 1000, 2)
+        END                 AS distance_km"""
 
 # Nome e marca del prodotto in minuscolo, per il prefiltro dei candidati (vedi
 # il punto 1 qui sotto e _prefilter_like). Il minuscolo e' quello "solo ASCII"
@@ -592,7 +664,9 @@ def _norm_sql(espressione: str) -> str:
 # Dentro la classe resta match_rank (10 = il nome e' solo la voce piu' la
 # quantita': "Nutella 750 g"; 9 = il nome comincia con la voce; 8 = la voce e'
 # nel nome; 7 = nella marca; 6 = le parole ci sono tutte, sparse) e poi il
-# prezzo. In piu' le esclusioni per parola di _irrelevant_regex, per i
+# prezzo. "Negozio" e' quello che si mostra (n, vedi _NEGOZIO_MOSTRATO_SQL):
+# di solito quello del prezzo, per le offerte nazionali il punto vendita
+# vicino. In piu' le esclusioni per parola di _irrelevant_regex, per i
 # derivati che nessuna regola generale riconosce ("Uova sode").
 # Tutti i confronti si fanno sul testo senza accenti (_norm_sql).
 #
@@ -717,27 +791,16 @@ def _quick_item_sql(prefiltro: str, solo_in_zona: bool = False):
         ORDER BY classe DESC, match_rank DESC, similarity(p.name, :q) DESC, p.updated_at DESC NULLS LAST, p.id
         LIMIT 80
     )
-    SELECT DISTINCT ON (s.id)
-        s.id::text          AS store_id,
-        s.name              AS store_name,
-        c.name              AS chain_name,
-        c.slug              AS chain_slug,
-        c.shop_url          AS shop_url,
-        s.has_delivery      AS has_delivery,
-        s.has_click_collect AS has_click_collect,
-        (s.external_id LIKE '%-online') AS is_online,
-        s.external_id       AS external_id,
-        CASE WHEN s.external_id LIKE '%-online' THEN NULL
-             ELSE ROUND(ST_Distance(
-                    s.coordinates::geography,
-                    ST_Point(:lng, :lat)::geography
-                  )::numeric / 1000, 2)
-        END                 AS distance_km,
+    SELECT DISTINCT ON (n.id)
+        {_COLONNE_NEGOZIO_SQL},
         pr.price            AS price,
         pr.price_per_unit   AS price_per_unit,
         pr.product_url      AS product_url,
         p.id::text          AS product_id,
         p.name              AS product_name,
+        -- il codice a barre cosi' com'e' in catalogo (anche gli pseudo-codici
+        -- interni tipo "eurospin_..."): va nella risposta come matched_barcode
+        p.barcode           AS barcode,
         p.image_url         AS image_url,
         pr.in_stock         AS in_stock,
         pr.source           AS source,
@@ -751,6 +814,7 @@ def _quick_item_sql(prefiltro: str, solo_in_zona: bool = False):
                   AND pr.store_id = ANY({_NEGOZI_ZONA_SQL})
     JOIN stores s  ON pr.store_id = s.id   AND s.is_active = TRUE
     JOIN chains c  ON s.chain_id = c.id
+    {_NEGOZIO_MOSTRATO_SQL}
     WHERE {_PREZZO_VALIDO_SQL}
       -- Una promo SCADUTA non entra nel piano carrello. La selezione e'
       -- `ORDER BY pr.price ASC`, quindi la riga piu' economica vince: senza
@@ -769,7 +833,7 @@ def _quick_item_sql(prefiltro: str, solo_in_zona: bool = False):
     -- Con strategia "availability" (:prefer_stock) il prodotto in stock vince a
     -- parità di pertinenza; altrimenti conta solo prezzo. NULL trattato come
     -- disponibile (nessuna info negativa).
-    ORDER BY s.id,
+    ORDER BY n.id,
              p.classe DESC,
              p.match_rank DESC,
              (CASE WHEN :prefer_stock THEN COALESCE(pr.in_stock, TRUE) ELSE TRUE END) DESC,
@@ -794,27 +858,16 @@ _QUICK_ITEM_IDS_ZONA_SQL = _quick_item_sql(_PREFILTRO_IDS, solo_in_zona=True)
 
 # Variante per prodotto SCELTO: stesso prodotto (p.id) confrontato tra i negozi.
 _QUICK_ITEM_BY_ID_SQL = text(f"""
-    SELECT DISTINCT ON (s.id)
-        s.id::text          AS store_id,
-        s.name              AS store_name,
-        c.name              AS chain_name,
-        c.slug              AS chain_slug,
-        c.shop_url          AS shop_url,
-        s.has_delivery      AS has_delivery,
-        s.has_click_collect AS has_click_collect,
-        (s.external_id LIKE '%-online') AS is_online,
-        s.external_id       AS external_id,
-        CASE WHEN s.external_id LIKE '%-online' THEN NULL
-             ELSE ROUND(ST_Distance(
-                    s.coordinates::geography,
-                    ST_Point(:lng, :lat)::geography
-                  )::numeric / 1000, 2)
-        END                 AS distance_km,
+    SELECT DISTINCT ON (n.id)
+        {_COLONNE_NEGOZIO_SQL},
         pr.price            AS price,
         pr.price_per_unit   AS price_per_unit,
         pr.product_url      AS product_url,
         p.id::text          AS product_id,
         p.name              AS product_name,
+        -- il codice a barre cosi' com'e' in catalogo (anche gli pseudo-codici
+        -- interni tipo "eurospin_..."): va nella risposta come matched_barcode
+        p.barcode           AS barcode,
         p.image_url         AS image_url,
         pr.in_stock         AS in_stock,
         pr.source           AS source,
@@ -827,6 +880,7 @@ _QUICK_ITEM_BY_ID_SQL = text(f"""
                   AND pr.store_id = ANY({_NEGOZI_ZONA_SQL})
     JOIN stores s  ON pr.store_id = s.id   AND s.is_active = TRUE
     JOIN chains c  ON s.chain_id = c.id
+    {_NEGOZIO_MOSTRATO_SQL}
     WHERE pr.price >= :min_valid_price
       AND NOT pr.quarantined
       AND {_FRESH_SQL}
@@ -837,7 +891,7 @@ _QUICK_ITEM_BY_ID_SQL = text(f"""
             OR pr.promo_expires >= (now() AT TIME ZONE 'Europe/Rome')::date
           )
       AND {_ZONA_SQL}
-    ORDER BY s.id,
+    ORDER BY n.id,
              (CASE WHEN :prefer_stock THEN COALESCE(pr.in_stock, TRUE) ELSE TRUE END) DESC,
              pr.price ASC,
              pr.id
@@ -1080,6 +1134,9 @@ def _contesto_zona(lat: float, lng: float, radius_m: float, prefer_stock: bool) 
     parametri = {
         "lat": lat, "lng": lng, "radius_m": radius_m, "min_valid_price": MIN_VALID_PRICE,
         "no_online": no_online,
+        # Costante (non dipende dalla zona): QUALI punti vendita ci sono nel
+        # raggio lo decide la query da lat/lng/raggio, gia' nella chiave.
+        "negozi_offerte": negozi_offerte_param(),
         "prefer_stock": prefer_stock,
         **_FRESH_PARAMS,
     }
@@ -1209,6 +1266,7 @@ def _articolo(indice: int, riga: dict) -> dict:
         "subtotal": riga["subtotal"],
         "in_stock": riga["in_stock"],
         "matched_product_id": riga["matched_product_id"],
+        "matched_barcode": riga["matched_barcode"],
         "image_url": riga["image_url"],
     }
 
@@ -1307,6 +1365,10 @@ async def optimize_quick(
             "in_stock": best_row["in_stock"],
             "match_type": match_type,
             "matched_product_id": best_row["product_id"],
+            # Codice a barre del prodotto scelto (products.barcode, cosi'
+            # com'e'; None se manca): serve all'app per ritrovare lo stesso
+            # prodotto sul sito di una catena. Campo aggiunto, opzionale.
+            "matched_barcode": best_row.get("barcode"),
             "matched_product_name": best_row["product_name"],
         })
 
@@ -1351,6 +1413,7 @@ async def optimize_quick(
                 "in_stock": r["in_stock"],
                 "match_type": match_type,
                 "matched_product_id": r["product_id"],
+                "matched_barcode": r.get("barcode"),
                 "matched_product_name": r["product_name"],
             }
             st["total"] = round(st["total"] + sub, 2)

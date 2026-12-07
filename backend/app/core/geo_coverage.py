@@ -178,3 +178,29 @@ def offer_chains_param(chains_nearby: list[str]) -> str:
     "slug1,slug2" per il bind param `offer_chains`.
     """
     return ",".join(sorted(FLYER_CHAINS.intersection(chains_nearby)))
+
+
+# ── Piani della spesa (lists.optimize-quick): il negozio "offerte" nazionale ──
+# Nei piani non basta sapere che la catena e' in zona: ogni riga va attribuita a
+# un negozio in cui si puo' andare. Qui stanno gli external_id dei negozi che
+# raccolgono le offerte NAZIONALI di una catena: i loro prezzi entrano nel
+# piano di chi ha un punto vendita di quella catena nel raggio, attribuiti al
+# piu' vicino (vedi lists._zona_sql e lists._NEGOZIO_MOSTRATO_SQL).
+# MD non c'e' apposta: le sue offerte stanno su "md-pv-1", che e' un negozio
+# vero (MD Budrio); usarlo per tutta Italia e' una decisione di prodotto non
+# ancora presa. Il giorno che lo fosse, basta aggiungere "md-pv-1" qui sotto.
+# ("md-offerte" esiste ma e' disattivato: non servirebbe a nulla.)
+NEGOZI_OFFERTE_NAZIONALI: tuple[str, ...] = (
+    "aldi-offerte",
+    "lidl-offerte",
+    "penny-offerte",
+)
+
+
+def negozi_offerte_param() -> str:
+    """
+    I negozi qui sopra come stringa "id1,id2" per il bind param
+    `negozi_offerte` (stessa forma di `no_online`: una lista Python passata a
+    un cast `text[]` non funziona con questo driver).
+    """
+    return ",".join(NEGOZI_OFFERTE_NAZIONALI)

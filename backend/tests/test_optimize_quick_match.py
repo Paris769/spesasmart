@@ -377,7 +377,7 @@ def test_la_query_ordina_per_classe_e_pertinenza_prima_del_prezzo(query):
     sql = " ".join(getattr(lists, query).text.split())
     # Tra i candidati (prima del taglio) e nella scelta per negozio.
     assert "ORDER BY classe DESC, match_rank DESC, similarity(p.name, :q) DESC" in sql
-    assert "ORDER BY s.id, p.classe DESC, p.match_rank DESC," in sql
+    assert "ORDER BY n.id, p.classe DESC, p.match_rank DESC," in sql
     assert sql.rindex("p.match_rank DESC,") < sql.rindex("pr.price ASC")
     assert "AND (p.classe > 0 OR NOT EXISTS (SELECT 1 FROM candidates altri WHERE altri.classe > 0))" in sql
     assert "WHEN :has_head AND substring(p.nome_n from :head_prefix_re) ~ :marker_re THEN 0" in sql

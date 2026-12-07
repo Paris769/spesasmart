@@ -790,6 +790,7 @@ def _controlla_articoli(out, catalogo, voci, quantita):
                         "subtotal": round(riga["price"] * quantita[a["indice"]], 2),
                         "in_stock": riga["in_stock"],
                         "matched_product_id": riga["product_id"],
+                        "matched_barcode": riga.get("barcode"),
                         "image_url": riga["image_url"],
                     }
                 assert round(sum(a["subtotal"] for a in articoli), 2) == negozio["prodotti"]
@@ -1168,3 +1169,199 @@ def test_esclusioni_anche_con_piu_parole():
     assert not esclude("pasta sfoglia", "Pasta Sfoglia Rotonda 230 g")
     assert not esclude("caffe latte", "Caffe Latte 250 ml")
     assert esclude("latte", "Latte Detergente Corpo")
+
+
+# ── Offerte nazionali dei discount: nel piano, sul punto vendita vicino ─────
+# Lidl, Penny e Aldi tengono le offerte su un solo negozio nazionale
+# ("lidl-offerte"...). La query le fa entrare se la catena ha un punto vendita
+# nel raggio, e le attribuisce a quello: qui si prova com'e' scritta e che
+# cosa ne fa la risposta. I numeri sono quelli veri di Crema il 2026-12-05.
+
+_TUTTE_LE_QUERY = [
+    "_QUICK_ITEM_SQL", "_QUICK_ITEM_IDS_SQL", "_QUICK_ITEM_ZONA_SQL",
+    "_QUICK_ITEM_IDS_ZONA_SQL", "_QUICK_ITEM_BY_ID_SQL",
+]
+
+
+def _riga_lidl(price, voce, original_price=None, barcode="lidl_11151157"):
+    """La riga che la query rende per un'offerta di lidl-offerte vista da Crema."""
+    return {
+        **_riga("lidl-crema", "lidl", price, voce),
+        "store_name": "Lidl Crema", "external_id": "IT00371", "distance_km": 1.14,
+        "source": "lidl", "original_price": original_price, "promo_label": "Offerta Lidl",
+        "barcode": barcode,
+    }
+
+
+def _con_codice(riga, codice):
+    return {**riga, "barcode": codice}
+
+
+def test_negozi_offerte_nazionali_senza_md():
+    from app.core import geo_coverage
+
+    assert geo_coverage.NEGOZI_OFFERTE_NAZIONALI == ("aldi-offerte", "lidl-offerte", "penny-offerte")
+    # MD Budrio e' un negozio vero: non e' (ancora) il volantino di tutta Italia.
+    assert "md-pv-1" not in geo_coverage.NEGOZI_OFFERTE_NAZIONALI
+    assert geo_coverage.negozi_offerte_param() == "aldi-offerte,lidl-offerte,penny-offerte"
+    parametri, _chiave = lists._contesto_zona(45.3645, 9.6855, 5000.0, False)
+    assert parametri["negozi_offerte"] == "aldi-offerte,lidl-offerte,penny-offerte"
+
+
+def test_aggiungere_un_negozio_offerte_e_una_riga(monkeypatch):
+    from app.core import geo_coverage
+
+    monkeypatch.setattr(
+        geo_coverage, "NEGOZI_OFFERTE_NAZIONALI", geo_coverage.NEGOZI_OFFERTE_NAZIONALI + ("md-pv-1",)
+    )
+    parametri, _chiave = lists._contesto_zona(45.3645, 9.6855, 5000.0, False)
+    assert parametri["negozi_offerte"].split(",")[-1] == "md-pv-1"
+
+
+@pytest.mark.parametrize("query", _TUTTE_LE_QUERY)
+def test_la_zona_comprende_le_offerte_delle_catene_con_un_negozio_nel_raggio(query):
+    sql = " ".join(getattr(lists, query).text.split())
+    fisico = " ".join(lists._punto_vendita_nel_raggio_sql("vf").split())
+    # Un punto vendita vero: attivo, nel raggio, ne' online ne' "offerte".
+    assert fisico.startswith(
+        "vf.is_active = TRUE AND vf.external_id NOT LIKE '%-online' "
+        "AND vf.external_id NOT LIKE '%-offerte' AND ST_DWithin( vf.coordinates::geography,"
+    )
+    for s in ("zs", "s"):  # nell'elenco dei negozi e nella condizione finale
+        assert (
+            f"OR ({s}.external_id = ANY(string_to_array(:negozi_offerte, ',')) AND EXISTS ( "
+            f"SELECT 1 FROM stores vf WHERE vf.chain_id = {s}.chain_id AND {fisico} ))"
+        ) in sql
+    # Il negozio "offerte" deve essere attivo anche lui (md-offerte non lo e').
+    assert "JOIN stores s ON pr.store_id = s.id AND s.is_active = TRUE" in sql
+    # Stesse regole di freschezza e di scadenza delle altre righe: una sola
+    # WHERE finale, nessun ramo a parte per le offerte.
+    assert sql.count("pr.scraped_at >= NOW() - make_interval(") == (2 if "_ZONA_" in query else 1)
+    assert not re.search(r":[a-z_]+::", sql)
+
+
+@pytest.mark.parametrize("query", _TUTTE_LE_QUERY)
+def test_la_riga_di_un_offerta_nazionale_va_al_punto_vendita_piu_vicino(query):
+    sql = " ".join(getattr(lists, query).text.split())
+    vicino = " ".join(lists._punto_vendita_nel_raggio_sql("vicino").split())
+    assert (
+        "LEFT JOIN LATERAL ( SELECT vicino.id FROM stores vicino "
+        "WHERE s.external_id = ANY(string_to_array(:negozi_offerte, ',')) "
+        f"AND vicino.chain_id = s.chain_id AND {vicino} "
+        "ORDER BY ST_Distance(vicino.coordinates::geography, ST_Point(:lng, :lat)::geography), vicino.id "
+        "LIMIT 1 ) fisico ON TRUE JOIN stores n ON n.id = COALESCE(fisico.id, s.id)"
+    ) in sql
+    # Una riga per negozio MOSTRATO, e sono suoi id, nome, servizi e distanza.
+    assert "SELECT DISTINCT ON (n.id) n.id::text AS store_id, n.name AS store_name," in sql
+    assert "n.has_delivery AS has_delivery, n.has_click_collect AS has_click_collect," in sql
+    assert "(n.external_id LIKE '%-online') AS is_online, n.external_id AS external_id," in sql
+    assert "ST_Distance( n.coordinates::geography, ST_Point(:lng, :lat)::geography )" in sql
+    assert " ORDER BY n.id, " in sql
+    for vecchia in ("s.id::text", "s.name ", "s.has_delivery", "DISTINCT ON (s.id)", "ORDER BY s.id"):
+        assert vecchia not in sql
+    # La provenienza resta quella della riga di prezzo.
+    assert "pr.source AS source, pr.promo_expires AS promo_expires," in sql
+
+
+def test_offerta_lidl_nel_piano_sul_negozio_vicino(monkeypatch):
+    catalogo = {
+        "broccoli": [
+            _riga_lidl(0.99, "broccoli", original_price=1.69),
+            _con_codice(_riga("f1", "famila", 2.59, "broccoli"), "8003100831903"),
+            _con_codice(_riga("e1", "esselunga", 2.99, "broccoli", online=True), "esselunga-747066"),
+        ],
+        # Senza prezzo barrato e senza scadenza la riga afferma un prezzo, non
+        # uno sconto: resta "prezzo in negozio" (regola di price_origin).
+        "carote": [
+            _riga_lidl(1.19, "carote", barcode="lidl_11151143"),
+            _con_codice(_riga("f1", "famila", 0.79, "carote"), "8015608000071"),
+        ],
+    }
+    _usa(monkeypatch, Sessioni(catalogo))
+    out = asyncio.run(lists.optimize_quick(_body(["broccoli", "carote"], lat=45.3645, lng=9.6855)))
+
+    lidl = next(s for s in out["single_ranking"] if s["chain_slug"] == "lidl")
+    assert (lidl["store_id"], lidl["store_name"], lidl["distance_km"], lidl["is_online"]) == (
+        "lidl-crema", "Lidl Crema", 1.14, False,
+    )
+    broccoli, carote = lidl["items"]
+    assert broccoli["origine"] == "volantino" and broccoli["origine_label"].startswith("offerta volantino")
+    assert carote["origine"] == "negozio" and carote["origine_label"] == "prezzo in negozio"
+    # Il negozio somma un'offerta a tempo e un prezzo di scaffale: lo dice.
+    assert lidl["avviso"]
+    # Nello split la voce piu' economica viene da Lidl, come un negozio qualunque.
+    scelte = {i["query"]: s["store_name"] for s in out["multi_store"]["stores"] for i in s["items"]}
+    assert scelte == {"broccoli": "Lidl Crema", "carote": "famila f1"}
+    # Un negozio fisico per il piano netto: niente minimo, niente consegna.
+    negozi_piano = {
+        n["store_id"] for piano in out["piano_netto"].values()
+        for opzione in ("singolo", "diviso") if piano.get(opzione)
+        for n in piano[opzione]["negozi"]
+    }
+    assert negozi_piano  # il piano si calcola anche con Lidl tra i negozi
+    json.dumps(out)
+
+
+# ── matched_barcode ─────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("query", _TUTTE_LE_QUERY)
+def test_ogni_query_legge_il_codice_a_barre(query):
+    sql = " ".join(getattr(lists, query).text.split())
+    assert sql.count("p.barcode AS barcode,") == 1
+
+
+def test_matched_barcode_in_ogni_voce_della_risposta(monkeypatch):
+    catalogo = {
+        "latte": [
+            _con_codice(_riga("f1", "famila", 1.0, "latte"), "8003100831903"),
+            _con_codice(_riga("e1", "esselunga", 1.2, "latte", online=True), "esselunga-747066"),
+        ],
+        # Pseudo-codice interno: esce cosi' com'e'. Prodotto senza codice: None.
+        "pane": [
+            _con_codice(_riga("f1", "famila", 2.0, "pane"), "eurospin_123"),
+            _con_codice(_riga("e1", "esselunga", 1.5, "pane", online=True), None),
+        ],
+        PID: [_riga_lidl(0.99, "broccoli", original_price=1.69)],
+    }
+    _usa(monkeypatch, Sessioni(catalogo))
+    body = _body(["latte", "pane", lists.QuickItem(query="broccoli", product_id=PID)])
+
+    async def prova():
+        fredda = await lists.optimize_quick(body)
+        calda = await lists.optimize_quick(body)
+        diretta = await lists.optimize_quick(
+            body, db=DbEsplicito([catalogo["latte"], catalogo["pane"], catalogo[PID]])
+        )
+        return fredda, calda, diretta
+
+    fredda, calda, diretta = asyncio.run(prova())
+    assert calda["cache"] == {"hits": 3, "misses": 0}
+    # Dal database, dalla cache e da sessione esplicita: stessa risposta.
+    assert _senza_tempi(fredda) == _senza_tempi(calda) == _senza_tempi(diretta)
+
+    per_negozio = {s["store_id"]: {i["query"]: i["matched_barcode"] for i in s["items"]}
+                   for s in fredda["single_ranking"]}
+    assert per_negozio == {
+        "f1": {"latte": "8003100831903", "pane": "eurospin_123"},
+        "e1": {"latte": "esselunga-747066", "pane": None},
+        "lidl-crema": {"broccoli": "lidl_11151157"},  # prodotto scelto (match esatto), riga da volantino
+    }
+    assert fredda["best_single"]["items"][0]["matched_barcode"] == "esselunga-747066"
+    nello_split = {i["query"]: i["matched_barcode"] for s in fredda["multi_store"]["stores"] for i in s["items"]}
+    assert nello_split == {"latte": "8003100831903", "pane": None, "broccoli": "lidl_11151157"}
+    articoli = [
+        a for piano in fredda["piano_netto"].values() for opzione in ("singolo", "diviso") if piano.get(opzione)
+        for n in piano[opzione]["negozi"] for a in n["articoli"]
+    ]
+    assert articoli and all("matched_barcode" in a for a in articoli)
+    for a in articoli:
+        assert a["matched_barcode"] in ("8003100831903", "esselunga-747066", "eurospin_123", "lidl_11151157", None)
+
+
+def test_matched_barcode_none_se_la_riga_non_lo_porta(monkeypatch):
+    # Una riga senza la colonna (query vecchia in cache, database finto) non
+    # rompe la risposta: il campo c'e' e vale None.
+    _usa(monkeypatch, Sessioni({"latte": [_riga("f1", "famila", 1.0, "latte")]}))
+    out = asyncio.run(lists.optimize_quick(_body(["latte"])))
+    assert out["best_single"]["items"][0]["matched_barcode"] is None
+    assert out["multi_store"]["stores"][0]["items"][0]["matched_barcode"] is None
